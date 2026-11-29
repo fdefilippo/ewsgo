@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -254,10 +255,7 @@ func (d *mailDraft) submitMeeting(ctx context.Context, session core.Session, nat
 		return core.ErrInvalid
 	}
 	key := sha256.Sum256(append([]byte("MAPI meeting submission\x00"), keyData...))
-	if kind == core.MeetingRequestMessage {
-		if m.Sequence != 0 {
-			return core.ErrUnsupported
-		}
+	if kind == core.MeetingRequestMessage && m.Sequence == 0 {
 		key = core.MeetingInvitationKey(m.UID)
 	}
 	payload := sha256.Sum256(details)
@@ -270,9 +268,9 @@ func (d *mailDraft) submitMeeting(ctx context.Context, session core.Session, nat
 
 func stageMAPIMeeting(ctx context.Context, box core.Mailbox, calendar core.ID, uid string,
 	kind core.MeetingMessageKind, sequence int32, request core.MeetingInvitation) (core.SendAttempt, error) {
-	if kind == core.MeetingRequestMessage {
+	if kind == core.MeetingRequestMessage && sequence == 0 {
 		backend, ok := box.(core.MeetingInvitationBackend)
-		if !ok || sequence != 0 || !request.Appointment.Start.Before(request.Appointment.End) {
+		if !ok || !request.Appointment.Start.Before(request.Appointment.End) {
 			return nil, core.ErrUnsupported
 		}
 		return backend.StageMeetingInvitation(calendar, request, uid)
@@ -287,6 +285,9 @@ func stageMAPIMeeting(ctx context.Context, box core.Mailbox, calendar core.ID, u
 	}
 	if item.Meeting == nil || item.UID != uid || item.Identity.Parent != calendar || item.Identity.Kind != core.AppointmentItem {
 		return nil, core.ErrConflict
+	}
+	if kind == core.MeetingRequestMessage {
+		return stageMAPIMeetingUpdate(box, item, sequence, request)
 	}
 	participants := item.Meeting.Participants
 	if kind == core.MeetingCancellationMessage {
@@ -346,6 +347,58 @@ func stageMAPIMeeting(ctx context.Context, box core.Mailbox, calendar core.ID, u
 		return nil, core.ErrUnsupported
 	}
 	return backend.StageMeetingReply(ctx, item.Identity, core.MeetingReply{Choice: choice, NotifyOrganizer: true})
+}
+
+func stageMAPIMeetingUpdate(box core.Mailbox, item core.Appointment, sequence int32, request core.MeetingInvitation) (core.SendAttempt, error) {
+	writer, ok := box.(core.MeetingDetailsWriter)
+	next := request.Appointment
+	if !ok || !item.Meeting.OwnerOrganizer || item.Type != core.AppointmentSingle || item.Cancelled ||
+		item.AllDay || next.AllDay || !next.Start.Before(next.End) || request.HTML || next.Body != item.Body ||
+		request.RequestResponses != item.Meeting.RequestResponse {
+		return nil, core.ErrUnsupported
+	}
+	if int64(sequence) != int64(item.Meeting.Sequence)+1 {
+		return nil, core.ErrConflict
+	}
+	recipients := make(map[string]bool, len(item.Meeting.Participants))
+	for _, member := range item.Meeting.Participants {
+		recipients[strings.ToLower(member.Address)] = member.Optional
+	}
+	if len(recipients) != len(item.Meeting.Participants) {
+		return nil, core.ErrInvalidSendRecipients
+	}
+	for _, recipient := range request.Attendees {
+		address := strings.ToLower(recipient.Address)
+		if optional, found := recipients[address]; !found || optional != recipient.Optional {
+			return nil, core.ErrInvalidSendRecipients
+		}
+		delete(recipients, address)
+	}
+	if len(recipients) != 0 {
+		return nil, core.ErrInvalidSendRecipients
+	}
+	if next.Subject == item.Subject && next.Location == item.Location && next.Start.Equal(item.Start) && next.End.Equal(item.End) {
+		return nil, core.ErrInvalid
+	}
+	patch := core.AppointmentDetailsPatch{Subject: &next.Subject, Location: &next.Location, Start: &next.Start, End: &next.End}
+	return func(ctx context.Context) (core.ID, error) {
+		saved, err := writer.UpdateMeetingDetails(ctx, item, patch)
+		if err != nil {
+			switch {
+			case errors.Is(err, core.ErrConflict), errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrUnsupported),
+				errors.Is(err, core.ErrAccessDenied), errors.Is(err, core.ErrInvalid):
+				return "", core.ErrSendRejected
+			default:
+				return "", err
+			}
+		}
+		if saved.Identity.ID != item.Identity.ID || saved.Identity.Parent != item.Identity.Parent || saved.UID != item.UID ||
+			saved.Identity.Revision == 0 || saved.Identity.Revision == item.Identity.Revision ||
+			saved.Meeting == nil || saved.Meeting.Sequence != uint32(sequence) {
+			return "", core.ErrOutcomeUnknown
+		}
+		return saved.Identity.ID, nil
+	}, nil
 }
 
 func (d *mailDraft) meetingObject() core.Object {

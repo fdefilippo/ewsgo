@@ -342,7 +342,8 @@ func (t *SessionTransport) executeStore(ctx context.Context, session core.Sessio
 			}
 			if messageSlots[op.Input] {
 				for _, tag := range op.Properties.tags {
-					if variableMessageProperty(tag) || t.contactsMetadataSpike && contactVariableProperty(tag) ||
+					if variableMessageProperty(tag) || meetingIdentityVariableProperty(tag) ||
+						t.contactsMetadataSpike && contactVariableProperty(tag) ||
 						t.calendarMetadataSpike && calendarVariableProperty(tag) {
 						op.Properties.hasVariableMessage = true
 						break
@@ -517,7 +518,9 @@ func (t *SessionTransport) executeStore(ctx context.Context, session core.Sessio
 			}
 		case 0x03:
 			response = openStoreMessage(ctx, session, state, op, buffer.Handles, t.faiCollectorSpike, t.mailDraftCreator != nil)
-			if binary.LittleEndian.Uint32(response[2:]) != 0 {
+			code := binary.LittleEndian.Uint32(response[2:])
+			counts.execution.recordCalendarMessageOpen(state.mailbox, op, buffer.Handles, code)
+			if code != 0 {
 				counts.errors++
 			}
 		case ropReloadCachedInformation:
@@ -531,6 +534,9 @@ func (t *SessionTransport) executeStore(ctx context.Context, session core.Sessio
 				counts.errors++
 			}
 		case ropGetMessageStatus, ropSetMessageStatus:
+			if counts.tableProfileEnabled {
+				counts.execution.recordMessageStatus(state.mailbox, op, buffer.Handles)
+			}
 			response = messageStatus(ctx, session, state.mailbox, op, buffer.Handles)
 			if binary.LittleEndian.Uint32(response[2:]) != 0 {
 				counts.errors++
@@ -542,6 +548,9 @@ func (t *SessionTransport) executeStore(ctx context.Context, session core.Sessio
 				counts.errors++
 			}
 		case ropCopyTo, ropCopyProperties:
+			if counts.tableProfileEnabled {
+				counts.execution.recordCopyProperties(state.mailbox, op, buffer.Handles)
+			}
 			response = copyMessageTo(ctx, session, state.mailbox, op, buffer.Handles)
 			if binary.LittleEndian.Uint32(response[2:]) != 0 {
 				counts.errors++
@@ -943,7 +952,11 @@ func (t *SessionTransport) executeStore(ctx context.Context, session core.Sessio
 				counts.errors++
 			}
 		case ropSetProperties, ropSetPropertiesNoReplicate:
-			if op.FAISet != nil {
+			if op.MeetingProcessedSet != nil {
+				response = stageMeetingProcessing(state.mailbox, op, buffer.Handles)
+			} else if op.MeetingMessageSet {
+				response = stageMeetingMessageProperties(state.mailbox, op, buffer.Handles)
+			} else if op.FAISet != nil {
 				response = t.executeFAI(ctx, session, state.mailbox, op, buffer.Handles, nil)
 			} else if op.SpecialFolderReference != nil {
 				response = setSpecialFolderReference(ctx, session, state.mailbox, op, buffer.Handles, metadata)

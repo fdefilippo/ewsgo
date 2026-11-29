@@ -14,15 +14,27 @@ import (
 )
 
 func jmapEWS(ctx context.Context, health http.Handler, backend *jmap.Client, store *sqlite.Store, instance string) (http.Handler, error) {
-	frontend, err := ews.NewPersistent(ctx, store, instance, func(ctx context.Context, session core.Session) error {
-		return jmap.Refresh(ctx, session, store, instance)
-	}, 200)
+	frontend, err := newPersistentJMAPEWS(ctx, store, instance)
 	if err != nil {
 		return nil, err
 	}
-	frontend.EnableMIMESending(NewMailSender(store, instance))
 	mux := http.NewServeMux()
 	mux.Handle("/EWS/Exchange.asmx", core.BasicTLS(backend, frontend.Serve))
 	mux.Handle("/", health)
 	return mux, nil
+}
+
+func newPersistentJMAPEWS(ctx context.Context, store *sqlite.Store, instance string) (*ews.Handler, error) {
+	frontend, err := ews.NewPersistent(ctx, store, instance, jmapProjectionRefresh(store, instance), 200)
+	if err != nil {
+		return nil, err
+	}
+	frontend.EnableMIMESending(NewMailSender(store, instance))
+	return frontend, nil
+}
+
+func jmapProjectionRefresh(store *sqlite.Store, instance string) func(context.Context, core.Session) error {
+	return func(ctx context.Context, session core.Session) error {
+		return jmap.Refresh(ctx, session, store, instance)
+	}
 }

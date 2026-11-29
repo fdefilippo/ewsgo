@@ -38,6 +38,12 @@ func (t *SessionTransport) executeFAI(ctx context.Context, session core.Session,
 	if code != 0 {
 		return fail(code)
 	}
+	if op.ID == 0x0c && object.message != nil && object.message.meetingProcessEdit {
+		if err := saveMeetingProcessing(ctx, session, object, op.Flags); err != nil {
+			return fail(faiError(err, true))
+		}
+		return binary.LittleEndian.AppendUint64(append(fail(0), op.Input), object.message.mid)
+	}
 	if object.message != nil && object.message.calendarException != nil && (isSetPropertiesROP(op.ID) || op.ID == 0x0c) {
 		attachment := object.message.calendarException
 		if err := attachment.authorize(ctx, session); err != nil {

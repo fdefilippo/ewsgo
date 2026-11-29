@@ -118,7 +118,7 @@ func skipRuleRestriction(r *reader, depth int) error {
 			return r.err
 		}
 		return skipRuleRestriction(r, depth+1)
-	case 10, 12: // Comment, Gromox Annotation.
+	case 10, 12: // Comment and legacy annotation.
 		count := r.take(1)
 		if count == nil {
 			return r.err
@@ -133,7 +133,7 @@ func skipRuleRestriction(r *reader, depth int) error {
 		if present != nil && present[0] != 0 {
 			return skipRuleRestriction(r, depth+1)
 		}
-	case 0xff: // Gromox null restriction.
+	case 0xff: // Legacy null restriction.
 	default:
 		return ErrUnsupported
 	}

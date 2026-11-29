@@ -10,6 +10,15 @@ import (
 
 const AppointmentIDPrefix = "appointment:"
 
+// Calendar availability uses AvailabilityState values stored as Integer.
+var (
+	CalendarAvailability         = Key{Set: WellKnown.Set, Name: "calendarAvailability"}
+	CalendarIntendedAvailability = Key{Set: WellKnown.Set, Name: "calendarIntendedAvailability"}
+)
+
+// CalendarSensitivity is the iCalendar CLASS translated to the sensitivity values of a calendar item.
+var CalendarSensitivity = Key{Set: WellKnown.Set, Name: "calendarSensitivity"}
+
 type AppointmentType uint8
 
 const (

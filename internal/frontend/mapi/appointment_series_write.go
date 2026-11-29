@@ -70,7 +70,7 @@ func (s *ramStore) updateAppointmentSeriesImport(ctx context.Context, box core.M
 	if err != nil {
 		return 0, err
 	}
-	return s.publishAppointmentImportEdit(ctx, d, version, before, after)
+	return s.publishAppointmentImportEdit(ctx, d, version, after)
 }
 
 func appointmentImportItem(values contentsValues) (core.Appointment, error) {
@@ -240,7 +240,7 @@ func updateAppointmentSeries(ctx context.Context, box core.Mailbox, before, desi
 	}
 	after, err := reader.GetCalendarAppointment(ctx, before.Identity.Parent, before.Identity.ID)
 	if err != nil || after.Identity.ID != before.Identity.ID || after.Identity.Parent != before.Identity.Parent ||
-		after.Identity.Kind != before.Identity.Kind || after.Identity.Revision < before.Identity.Revision || after.UID != before.UID ||
+		after.Identity.Kind != before.Identity.Kind || after.Identity.Revision == 0 || after.UID != before.UID ||
 		after.Type != core.AppointmentMaster || after.Participation != core.AppointmentPersonal || after.Cancelled ||
 		after.Subject != desired.Subject || after.Location != desired.Location || after.Body != before.Body ||
 		after.AllDay != before.AllDay || !after.Start.Equal(before.Start) || !after.End.Equal(before.End) ||

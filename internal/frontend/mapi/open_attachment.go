@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"time"
 
 	"ewsgo/internal/core"
 )
@@ -37,14 +38,17 @@ func (m openedMessage) requireContentRevision(object core.Object) error {
 	return nil
 }
 
-// MIME views remain usable only while their parent and content revision
-// still match. Empty appointment tables must still have no attachments.
+// Attachment views remain usable while their parent and revision match.
 func (s *ramStore) authorizeAttachmentContent(ctx context.Context, session core.Session, fid uint64, message openedMessage) error {
 	if message.mailDraft != nil {
 		return message.mailDraft.authorizeAttachments(ctx, session)
 	}
 	if message.calendarException != nil {
 		return message.calendarException.authorize(ctx, session)
+	}
+	if message.nativeException != nil {
+		_, err := s.readCalendarExceptionOccurrence(ctx, session, fid, *message.nativeException)
+		return err
 	}
 	message = message.rootMessage()
 	if s.isAppointmentMID(message.mid) {
@@ -68,6 +72,10 @@ func (s *ramStore) readOpenedAttachments(ctx context.Context, session core.Sessi
 	if message.calendarException != nil {
 		return nil, message.calendarException.authorize(ctx, session)
 	}
+	if message.nativeException != nil {
+		_, err := s.readCalendarExceptionOccurrence(ctx, session, fid, *message.nativeException)
+		return nil, err
+	}
 	if message.embedded != nil {
 		projection, err := s.readOpenedMailProjection(ctx, session, fid, message)
 		if err != nil {
@@ -88,27 +96,7 @@ func (s *ramStore) readOpenedAttachments(ctx context.Context, session core.Sessi
 		return nil, err // The FAI store does not contain attachments.
 	}
 	if key.special == core.CalendarFolder {
-		reader, ok := session.Mailbox().(core.AppointmentContentsReader)
-		if !ok {
-			return nil, core.ErrUnsupported
-		}
-		item, err := readOpenedCalendarAppointment(ctx, reader, folder, key)
-		if err != nil {
-			return nil, err
-		}
-		switch item.Type {
-		case core.AppointmentSingle:
-		case core.AppointmentMaster:
-			if item.SeriesSchedule == nil || len(item.SeriesSchedule.Exceptions) != 0 {
-				return nil, core.ErrUnsupported
-			}
-		default:
-			return nil, core.ErrUnsupported
-		}
-		if item.Identity.Properties[core.HasAttachments] != core.Bool(false) {
-			return nil, core.ErrUnsupported
-		}
-		return nil, ctx.Err()
+		return calendarExceptionRows(ctx, session, mailboxGUID, folder, key, message)
 	}
 	object, err := readOpenedMessageMIME(ctx, session, folder, key, message)
 	if err != nil {
@@ -255,7 +243,7 @@ func getOpenedAttachmentProperties(ctx context.Context, session core.Session, ob
 		tags := make([]uint32, 0, len(row))
 		for property := range row {
 			switch property.kind {
-			case 3, 0x001f, 0x0102:
+			case 3, 0x000b, 0x001f, 0x0040, 0x0102:
 				tags = append(tags, uint32(property.id)<<16|uint32(property.kind))
 			}
 		}
@@ -296,6 +284,23 @@ func attachmentProperty(row contentsValues, tag uint32, unicode bool, codePage u
 	if kind == 0 || kind == 3 {
 		if number, ok := row[contentsProperty{id: id, kind: 3}].(core.Integer); ok {
 			return folderPropertyValue{kind: 3, data: append32(nil, uint32(number))}
+		}
+	}
+	if kind == 0 || kind == 0x000b {
+		if value, ok := row[contentsProperty{id: id, kind: 0x000b}].(core.Bool); ok {
+			data := []byte{0}
+			if value {
+				data[0] = 1
+			}
+			return folderPropertyValue{kind: 0x000b, data: data}
+		}
+	}
+	if kind == 0 || kind == 0x0040 {
+		if value, ok := row[contentsProperty{id: id, kind: 0x0040}].(core.Timestamp); ok {
+			if budget < 8 {
+				return fail(0x8007000e)
+			}
+			return folderPropertyValue{kind: 0x0040, data: binary.LittleEndian.AppendUint64(nil, fileTime(time.Time(value)))}
 		}
 	}
 	switch kind {

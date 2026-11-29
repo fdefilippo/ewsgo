@@ -74,6 +74,16 @@ func (d ExecutionDiagnostic) AttachmentTable() (string, UnknownPropertyDiagnosti
 	return d.attachmentTable.fields()
 }
 
+// CalendarTable reports the last native appointment table open and query in a
+// batch. Query diagnostics contain row counts and public ID/type pairs only.
+func (d ExecutionDiagnostic) CalendarTable() (openRows, queryRows string, requested, missing UnknownPropertyDiagnostic) {
+	if d.calendarOpened {
+		openRows = strconv.FormatUint(uint64(d.calendarOpenRows), 10)
+	}
+	queryRows, requested, missing = d.calendarTable.fields()
+	return
+}
+
 func (d tableQueryDiagnostic) fields() (rows string, requested, missing UnknownPropertyDiagnostic) {
 	if d.queried {
 		rows = strconv.Itoa(int(d.queryRows))

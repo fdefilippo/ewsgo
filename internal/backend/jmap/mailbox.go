@@ -42,21 +42,23 @@ type folder struct {
 type address struct{ Name, Email string }
 
 type email struct {
-	ID             string          `json:"id"`
-	BlobID         string          `json:"blobId"`
-	ThreadID       string          `json:"threadId"`
-	MailboxIDs     map[string]bool `json:"mailboxIds"`
-	Keywords       map[string]bool `json:"keywords"`
-	Size           int64           `json:"size"`
-	ReceivedAt     time.Time       `json:"receivedAt"`
-	Subject        string          `json:"subject"`
-	Preview        string          `json:"preview"`
-	HasAttachments bool            `json:"hasAttachment"`
-	MessageIDs     []string        `json:"messageId"`
-	From           []address       `json:"from"`
-	To             []address       `json:"to"`
-	Cc             []address       `json:"cc"`
-	Bcc            []address       `json:"bcc"`
+	ID             string                  `json:"id"`
+	BlobID         string                  `json:"blobId"`
+	ThreadID       string                  `json:"threadId"`
+	MailboxIDs     map[string]bool         `json:"mailboxIds"`
+	Keywords       map[string]bool         `json:"keywords"`
+	Size           int64                   `json:"size"`
+	ReceivedAt     time.Time               `json:"receivedAt"`
+	Subject        string                  `json:"subject"`
+	Preview        string                  `json:"preview"`
+	HasAttachments bool                    `json:"hasAttachment"`
+	MessageIDs     []string                `json:"messageId"`
+	From           []address               `json:"from"`
+	To             []address               `json:"to"`
+	Cc             []address               `json:"cc"`
+	Bcc            []address               `json:"bcc"`
+	ReceiptHeader  json.RawMessage         `json:"header:Disposition-Notification-To:asRaw,omitempty"`
+	Attachments    []struct{ Type string } `json:"attachments,omitempty"`
 }
 
 type getResponse[T any] struct {
@@ -140,7 +142,7 @@ func (s *session) scanFolders(ctx context.Context) (getResponse[folder], error) 
 	if len(result.List)+len(result.NotFound) != 0 {
 		return result, errProtocol
 	}
-	err = s.scanIDs(ctx, "Mailbox", maxFolders, func(ids []string) error {
+	err = s.scanIDs(ctx, "Mailbox", nil, maxFolders, func(ids []string) error {
 		page, err := s.readFolders(ctx, ids)
 		if err != nil {
 			return err
@@ -174,12 +176,19 @@ func (s *session) scanFolders(ctx context.Context) (getResponse[folder], error) 
 	return result, err
 }
 
-func (s *session) getEmails(ctx context.Context, ids []string) (getResponse[email], error) {
+func (s *session) getEmails(ctx context.Context, ids []string, extraProperties ...string) (getResponse[email], error) {
 	var result getResponse[email]
-	err := s.call(ctx, "Email/get", map[string]any{"ids": ids, "properties": []string{
+	properties := []string{
 		"id", "blobId", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "subject", "preview",
 		"hasAttachment", "messageId", "from", "to", "cc", "bcc",
-	}}, &result)
+	}
+	args := map[string]any{"ids": ids}
+	if s.events != nil && len(ids) != 0 {
+		properties = append(properties, "attachments")
+		args["bodyProperties"] = []string{"type"}
+	}
+	args["properties"] = append(properties, extraProperties...)
+	err := s.call(ctx, "Email/get", args, &result)
 	if err != nil {
 		return result, err
 	}
@@ -259,6 +268,9 @@ func (e email) object(mailbox string) core.Object {
 		core.ReceivedAt: core.Timestamp(e.ReceivedAt), core.HasAttachments: core.Bool(e.HasAttachments),
 		core.ConversationID: core.Text(e.ThreadID),
 	}
+	if e.Keywords[meetingProcessedKeyword] {
+		properties[core.MeetingClientProcessed] = core.Bool(true)
+	}
 	if len(e.MessageIDs) != 0 {
 		properties[core.MessageID] = core.Text("<" + e.MessageIDs[0] + ">")
 	}
@@ -289,6 +301,9 @@ func (f folder) digest() [sha256.Size]byte { return fingerprint(f) }
 func (e email) digest() [sha256.Size]byte {
 	// Membership changes belong to the affected placement alone.
 	e.MailboxIDs = nil
+	// The immutable BlobID already identifies attachment content.
+	e.Attachments = nil
+	e.ReceiptHeader = nil
 	return fingerprint(e)
 }
 
@@ -298,6 +313,19 @@ func objectRevision(digest [sha256.Size]byte) core.Revision {
 
 func (s *session) Capabilities() core.Capabilities { return core.Capabilities{Attachments: true} }
 func (s *session) Root() core.ID                   { return rootID }
+
+func (s *session) MailboxState(ctx context.Context) (core.MailboxState, error) {
+	if err := ctx.Err(); err != nil {
+		return core.MailboxState{}, err
+	}
+	if s.auth.user == "" {
+		return core.MailboxState{}, core.ErrAuthentication
+	}
+	// Authenticate selected the primary account and checked isPersonal.
+	// JMAP submission does not expose the native draft API used by MAPI.
+	return core.MailboxState{Owner: true}, nil
+}
+
 func (s *session) Begin(context.Context, core.Target) (core.Edit, error) {
 	return nil, core.ErrUnsupported
 }
@@ -311,7 +339,12 @@ func (s *session) OwnFolderTree(ctx context.Context, _ []core.SpecialFolderKind)
 	if err != nil {
 		return nil, err
 	}
-	objects := make([]core.Object, 0, len(folders.List))
+	root, err := s.Get(ctx, rootID)
+	if err != nil {
+		return nil, err
+	}
+	objects := make([]core.Object, 1, len(folders.List)+1)
+	objects[0] = root
 	for _, f := range folders.List {
 		objects = append(objects, f.object())
 	}
@@ -319,11 +352,8 @@ func (s *session) OwnFolderTree(ctx context.Context, _ []core.SpecialFolderKind)
 }
 
 func (s *session) Query(ctx context.Context, q core.Query) (core.Page, error) {
-	if (q.Kind != core.Folder && q.Kind != core.Message) || len(q.Where) != 0 || q.OrderBy != nil {
-		return core.Page{}, core.ErrUnsupported
-	}
-	if q.Offset < 0 || q.Limit < 0 || q.Limit > maxFolders {
-		return core.Page{}, core.ErrInvalid
+	if err := validateFolderQuery(q); err != nil {
+		return core.Page{}, err
 	}
 	if q.Limit == 0 {
 		q.Limit = 100
@@ -335,15 +365,32 @@ func (s *session) Query(ctx context.Context, q core.Query) (core.Page, error) {
 	if err != nil {
 		return core.Page{}, err
 	}
+	return pageFolders(q, folders), nil
+}
+
+func validateFolderQuery(q core.Query) error {
+	if (q.Kind != core.Folder && q.Kind != core.Message) || len(q.Where) != 0 || q.OrderBy != nil {
+		return core.ErrUnsupported
+	}
+	if q.Offset < 0 || q.Limit < 0 || q.Limit > maxFolders {
+		return core.ErrInvalid
+	}
+	return nil
+}
+
+func pageFolders(q core.Query, folders []core.Object) core.Page {
+	if q.Limit == 0 {
+		q.Limit = 100
+	}
 	matches := folders[:0]
 	for _, f := range folders {
-		if q.Parent == "" || q.Parent == f.Parent {
+		if f.Parent != "" && (q.Parent == "" || q.Parent == f.Parent) {
 			matches = append(matches, f)
 		}
 	}
 	start := min(q.Offset, len(matches))
 	end := min(start+q.Limit, len(matches))
-	return core.Page{Objects: matches[start:end], NextOffset: end, More: end < len(matches)}, nil
+	return core.Page{Objects: matches[start:end], NextOffset: end, More: end < len(matches)}
 }
 
 func (s *session) queryMessages(ctx context.Context, q core.Query) (core.Page, error) {
@@ -438,7 +485,7 @@ func (s *session) Get(ctx context.Context, id core.ID) (core.Object, error) {
 	if err != nil {
 		return core.Object{}, err
 	}
-	return e.object(mailbox), nil
+	return e.versionedObject(mailbox), nil
 }
 
 func (s *session) readPlacement(ctx context.Context, id core.ID) (email, string, error) {

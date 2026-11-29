@@ -154,6 +154,126 @@ func TestTableRestrictionFindRowsCursorAndReset(t *testing.T) {
 		t.Fatal("Release leaked filter/source memory")
 	}
 }
+
+func TestTableFindRowAbsentMeetingProcessed(t *testing.T) {
+	f, _, _, _ := tableFilterFixture(t, 0x10)
+	exists := binary.LittleEndian.AppendUint32([]byte{8}, 0x7d01000b)
+	out, _ := f.run(tableFindWire(2, 0, 0, exists, nil))
+	if !bytes.Equal(out, ropError(0x4f, 2, PropertyNotFound)) {
+		t.Fatal("missing client processing flag should not match")
+	}
+	out, _ = f.run(tableFindWire(2, 0, 0, append([]byte{2}, exists...), nil))
+	if got := decodeFindRow(t, out, []uint32{0x0037001f, 0x674a0014})[0]; got != "Zulu" {
+		t.Fatalf("missing client processing flag did not match: %v", got)
+	}
+}
+
+func TestTableRestrictionExistsOnMultipleValues(t *testing.T) {
+	f, _, table, store := tableFilterFixture(t, 0x10)
+	ids, code := store.named.ids(context.Background(), []propertyName{keywordsName}, true)
+	if code != 0 || len(ids) != 1 {
+		t.Fatal("cannot register Keywords")
+	}
+	table.baseRows[1][keywordsValuesProperty] = core.Strings{"First", "Second"}
+	tag := uint32(ids[0])<<16 | 0x101f
+	exists := binary.LittleEndian.AppendUint32([]byte{8}, tag)
+	requireRestrictSuccess(t, f, exists)
+	if len(table.rows) != 1 || table.rows[0][fixedContentsProperty(0x0037001f)] != core.Text("Alpha") {
+		t.Fatal("Exists did not select only the row with Keywords")
+	}
+	requireRestrictSuccess(t, f, append([]byte{2}, exists...))
+	if len(table.rows) != 2 {
+		t.Fatal("Not Exists did not select the rows without Keywords")
+	}
+	const optionalMultipleBinary = 0x36e41102
+	requireRestrictSuccess(t, f, binary.LittleEndian.AppendUint32([]byte{8}, optionalMultipleBinary))
+	if len(table.rows) != 0 {
+		t.Fatal("Exists matched an unavailable property")
+	}
+}
+
+func TestCalendarTableSortAndFindOptionalOwnerAppointmentID(t *testing.T) {
+	table := &contentsTable{special: core.CalendarFolder}
+	store := &ramStore{}
+	property := fixedContentsProperty(ownerAppointmentIDTag)
+	stored := contentsValues{property: core.Integer(-2)}
+	missing := contentsValues{}
+	keys, _, err := bindTableSort(table, &store.named, &tableSortRequest{keys: []tableSortKey{{tag: ownerAppointmentIDTag}}})
+	rows := []contentsValues{stored, missing}
+	if err != nil || sortBoundTableRows(rows, keys) != nil || rows[0][property] != nil {
+		t.Fatal("owner appointment ID should sort with absent values first")
+	}
+	bound, err := bindTableRestriction(table, store, &contentsRestriction{op: 8, tag: ownerAppointmentIDTag})
+	if err != nil {
+		t.Fatalf("owner appointment ID restriction failed to bind: %v", err)
+	}
+	if match, err := bound.matches(missing); err != nil || match {
+		t.Fatal("the absent optional owner appointment ID must remain absent")
+	}
+	if match, err := bound.matches(stored); err != nil || !match {
+		t.Fatal("the stored owner appointment ID must match the existence restriction")
+	}
+}
+
+func TestCalendarTableBindsRegisteredOptionalNamesAsAbsent(t *testing.T) {
+	store := &ramStore{}
+	name := propertyName{Set: [16]byte{1}, Kind: 1, Name: "Optional fixture"}
+	ids, code := store.named.ids(t.Context(), []propertyName{name}, true)
+	if code != 0 || len(ids) != 1 || ids[0] < 0x8001 {
+		t.Fatal("failed to register the optional property")
+	}
+	tag := uint32(ids[0])<<16 | 0x0040
+	table := &contentsTable{special: core.CalendarFolder}
+	_, _, err := bindTableSort(table, &store.named, &tableSortRequest{keys: []tableSortKey{{tag: tag}}})
+	if err != nil {
+		t.Fatal("registered optional Calendar sort key was rejected", err)
+	}
+	bound, err := bindTableRestriction(table, store, &contentsRestriction{op: 8, tag: tag})
+	if err != nil {
+		t.Fatal("registered optional Calendar restriction was rejected", err)
+	}
+	if match, err := bound.matches(contentsValues{}); err != nil || match {
+		t.Fatal("existence restriction matched a missing Calendar value", err)
+	}
+	if _, err := bindTableRestriction(&contentsTable{}, store, &contentsRestriction{op: 8, tag: tag}); !errors.Is(err, core.ErrUnsupported) {
+		t.Fatal("the native mail table accepted an arbitrary named restriction", err)
+	}
+}
+
+func TestMailTableFindsMeetingByCleanGlobalObjectID(t *testing.T) {
+	f, box := newContentsDownloadFixture(t)
+	f.transport.EnableContentsTableSpike()
+	parent := box.objects[0].Parent
+	for _, fixture := range []struct{ id, uid string }{{"different", "meeting-1"}, {"target", "meeting-2"}} {
+		object := messageTestObject(core.ID(fixture.id), parent)
+		object.MIME = []byte("Subject: " + fixture.id + "\r\n\r\nSynthetic invitation")
+		object.Properties[core.MeetingMessageUID] = core.Text(fixture.uid)
+		object.Properties[core.MeetingMessageType] = core.Integer(core.MeetingRequestMessage)
+		box.objects = append(box.objects, object)
+	}
+	table, store := openTableTest(t, f, 0)
+	subjectTag := uint32(0x0037001f)
+	faiRunOK(t, f, tableColumnsWire(2, subjectTag))
+	field := calendarSearchNamed(appointmentCleanID, 0x0102).property
+	ids, code := store.named.ids(t.Context(), []propertyName{field.name}, true)
+	if code != 0 || len(ids) != 1 {
+		t.Fatal("failed to register CleanGlobalObjectID")
+	}
+	tag := uint32(ids[0])<<16 | uint32(field.kind)
+	uid := appointmentGlobalIdentity("meeting-2")
+	raw := append32(append32([]byte{4, 4}, tag), tag)
+	raw = append(binary.LittleEndian.AppendUint16(raw, uint16(len(uid))), uid...)
+
+	out, _ := f.run(tableFindWire(2, 0, 0, raw, nil))
+	if got := decodeFindRow(t, out, []uint32{subjectTag})[0]; got != "target" {
+		t.Fatal("FindRow returned the wrong invitation")
+	}
+	requireRestrictSuccess(t, f, raw)
+	if len(table.rows) != 1 || len(table.baseRows) != 3 {
+		t.Fatal("Restrict did not isolate the matching invitation")
+	}
+}
+
 func TestTableFilterRefreshHiddenChangesAndFindOutput(t *testing.T) {
 	f, box, table, _ := tableFilterFixture(t, 0)
 	requireRestrictSuccess(t, f, tableSubjectRestriction("Bravo", 3))
@@ -249,6 +369,43 @@ func TestTableHierarchyRestrictionAndAssociatedFind(t *testing.T) {
 	out, _ = f.run(tableFindWire(2, 0, 0, filterWire(t, "04 04 03000770 03000000 08000000"), nil))
 	if decodeFindRow(t, out, []uint32{0x70070003})[0] != uint32(8) || box.sourceCalls != 0 {
 		t.Fatal("FAI find read native content or returned invented value")
+	}
+	// Outlook searches associated rows by an optional fixed binary tag.
+	// Its absence is a search result rather than a binding failure.
+	missing := filterWire(t, "04 04 02013e68 02013e68 0200 aabb")
+	out, _ = f.run(tableFindWire(2, 0, 0, missing, nil))
+	if !bytes.Equal(out, ropError(0x4f, 2, 0x8004010f)) {
+		t.Fatalf("FAI missing-property search response: %x", out)
+	}
+	out, _ = f.run(tableFindWire(2, 0, 0, append([]byte{2}, missing...), nil))
+	if decodeFindRow(t, out, []uint32{0x70070003})[0] != uint32(8) || box.sourceCalls != 0 {
+		t.Fatal("FAI negated match did not evaluate the missing cell")
+	}
+	out, _ = f.run(tableFindWire(2, 0, 0, filterWire(t, "08 02010080"), nil))
+	if !bytes.Equal(out, ropError(0x4f, 2, NotSupported)) {
+		t.Fatalf("FAI reserved property search response: %x", out)
+	}
+}
+
+func TestHierarchyFindFolderByEntryID(t *testing.T) {
+	f, _ := hierarchyTableFixture(t)
+	hierarchyTableOpen(t, f, 4)
+	faiRunOK(t, f, tableColumnsWire(2, 0x67480014))
+	faiRunOK(t, f, folderOperation(f.fids[Inbox], 4, 0, 3))
+	entry := faiRunOK(t, f, folderPropertiesOperation(4, 3, 1, folderEntryIDTag))
+	if len(entry) != 9+folderEntryIDBytes || entry[6] != 0 {
+		t.Fatal("Inbox did not return an EntryID")
+	}
+	criteria := append32(append32([]byte{4, 4}, folderEntryIDTag), folderEntryIDTag)
+	criteria = append(criteria, entry[7:]...)
+	out := faiRunOK(t, f, tableFindWire(2, 0, 0, criteria, nil))
+	if row := decodeFindRow(t, out, []uint32{0x67480014}); row[0] != f.fids[Inbox] {
+		t.Fatal("folder EntryID matched the wrong row", row)
+	}
+	criteria[len(criteria)-1] ^= 1
+	out, _ = f.run(tableFindWire(2, 0, 0, criteria, nil))
+	if !bytes.Equal(out, ropError(0x4f, 2, PropertyNotFound)) {
+		t.Fatal("unknown EntryID did not return NotFound", out)
 	}
 }
 

@@ -32,6 +32,12 @@ func messageContentPropertyTag(tag uint32) bool {
 	}
 }
 
+func messageAttachmentFlagsTag(tag uint32) bool {
+	id, kind := uint16(tag>>16), uint16(tag)
+	return id == 0x0e1b && (kind == 0 || kind == 0x000b) ||
+		id == 0x0e07 && (kind == 0 || kind == 0x0003)
+}
+
 func variableMessageProperty(tag uint32) bool {
 	id := uint16(tag >> 16)
 	return isAssociatedSpecificBinary(tag) || (id == messageBodyID || id == messageHTMLID || id == messageRTFTag>>16) && messageContentPropertyTag(tag)

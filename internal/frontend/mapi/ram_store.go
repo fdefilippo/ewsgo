@@ -91,12 +91,13 @@ type ramStore struct {
 	recoverableMIDLease   *contentsLease
 	hierarchyMu           sync.Mutex // Serializes native reads and commits; never acquired under mu.
 	hierarchy             map[folderKey]hierarchyVersion
-	pendingCreations      map[uint64]hierarchyCreation // Guarded by mu and serialized by hierarchyMu.
-	unboundCreations      int                          // Reserved mapping slots without an acknowledged native ID.
-	pendingMailDrafts     map[string]pendingMailDraft  // Guarded by mu, indexed by the private MIME reference.
-	spoolerMu             sync.Mutex                   // Serializes native sends and the initial enqueue.
-	spoolerQueue          map[uint64]spooledDraft      // Guarded by mu, keyed by original MID.
-	outboxDrafts          map[core.ID]outboxDraft      // Guarded by mu, one entry per bound native message.
+	pendingCreations      map[uint64]hierarchyCreation            // Guarded by mu and serialized by hierarchyMu.
+	unboundCreations      int                                     // Reserved mapping slots without an acknowledged native ID.
+	pendingMailDrafts     map[string]pendingMailDraft             // Guarded by mu, indexed by the private MIME reference.
+	draftReplacements     map[uint64]mapireplica.DraftReplacement // Guarded by mu and serialized by contentsMu.
+	spoolerMu             sync.Mutex                              // Serializes native sends and the initial enqueue.
+	spoolerQueue          map[uint64]spooledDraft                 // Guarded by mu, keyed by original MID.
+	outboxDrafts          map[core.ID]outboxDraft                 // Guarded by mu, one entry per bound native message.
 	scope                 core.Scope
 	root                  core.ID
 	inbox                 core.ID

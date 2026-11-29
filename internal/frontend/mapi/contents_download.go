@@ -66,7 +66,7 @@ func appointmentContentsSchema(associated bool) func(contentsProperty) bool {
 			return fai(p)
 		}
 		switch uint32(p.id)<<16 | uint32(p.kind) {
-		case 0x001a001f, 0x0037001f, 0x0e070003, appointmentStartDateTag, appointmentEndDateTag, appointmentBodyTag:
+		case 0x001a001f, 0x0037001f, 0x0e070003, appointmentStartDateTag, appointmentEndDateTag, ownerAppointmentIDTag, appointmentBodyTag, appointmentSearchKeyTag:
 			return true
 		default:
 			return fai(p)

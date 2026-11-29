@@ -74,7 +74,7 @@ func (h *Handler) updateMeeting(ctx context.Context, session core.Session, ref r
 				}
 			}
 			if saved.Identity.ID != current.Identity.ID || saved.Identity.Parent != current.Identity.Parent ||
-				saved.UID != current.UID || saved.Identity.Revision <= current.Identity.Revision {
+				saved.UID != current.UID || saved.Identity.Revision == 0 || saved.Identity.Revision == current.Identity.Revision {
 				return "", core.ErrOutcomeUnknown
 			}
 			return saved.Identity.ID, nil

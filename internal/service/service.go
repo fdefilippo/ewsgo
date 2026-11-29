@@ -32,6 +32,8 @@ type Config struct {
 	KeyFile                         string
 	ZimbraOrigin                    string
 	JMAPSessionURL                  string
+	CardDAVURL                      string
+	CalDAVURL                       string
 	StorePath                       string
 	MAPISpike                       bool
 	MAPISessionSpike                bool
@@ -67,6 +69,10 @@ type Config struct {
 	DeploymentID                    string
 }
 
+func (c Config) davConfig() jmap.DAVConfig {
+	return jmap.DAVConfig{CalendarURL: c.CalDAVURL, AddressBookURL: c.CardDAVURL}
+}
+
 // Validate permits plaintext only on a literal loopback address. Hostnames
 // cannot turn a DNS change into an unintended public plaintext listener.
 func (c Config) Validate() error {
@@ -76,19 +82,22 @@ func (c Config) Validate() error {
 	if c.StorePath != "" && c.ZimbraOrigin == "" && c.JMAPSessionURL == "" {
 		return errors.New("persistent store requires a backend origin")
 	}
+	if (c.CardDAVURL != "" || c.CalDAVURL != "") && c.JMAPSessionURL == "" {
+		return errors.New("CalDAV and CardDAV require jmap-session-url")
+	}
 	if c.JMAPSessionURL != "" {
-		if c.ZimbraOrigin != "" || c.StorePath == "" || c.CertFile == "" || c.KeyFile == "" || c.OutlookLab {
-			return errors.New("JMAP requires SQLite and frontend TLS, and is exclusive with Zimbra and the Outlook lab")
+		if c.ZimbraOrigin != "" || c.StorePath == "" || c.CertFile == "" || c.KeyFile == "" {
+			return errors.New("JMAP requires SQLite and frontend TLS, and is exclusive with Zimbra")
 		}
-		if _, err := jmap.New(c.JMAPSessionURL, nil); err != nil {
-			return errors.New("jmap-session-url must be an HTTPS Session URL")
+		if _, err := jmap.NewWithDAV(c.JMAPSessionURL, c.davConfig(), nil, nil); err != nil {
+			return err
 		}
 	}
 	if c.MAPIPersistentReplica && (!c.MAPIStoreSpike || c.StorePath == "") {
 		return errors.New("persistent MAPI replica requires the laboratory store and a SQLite store path")
 	}
-	if c.MAPIPublicZimbraFolder != "" && (!c.MAPIStoreSpike || c.StorePath == "") {
-		return errors.New("MAPI public Zimbra store requires MAPI mailbox execution and a SQLite store path")
+	if c.MAPIPublicZimbraFolder != "" && (!c.MAPIStoreSpike || c.StorePath == "" || c.ZimbraOrigin == "") {
+		return errors.New("MAPI public Zimbra store requires Zimbra, MAPI mailbox execution and a SQLite store path")
 	}
 	if c.MAPIReadStateImport && (!c.MAPIFAICollectorSpike || !c.MAPIContentsDownloadSpike || !c.OutlookLab || !c.MAPIStoreSpike) {
 		return errors.New("MAPI read-state import requires laboratory RAM store, Contents download and upload collector")
@@ -166,7 +175,7 @@ func (c Config) Validate() error {
 		return errors.New("MAPI session spike requires the Outlook profile spike")
 	}
 	if c.OutlookProfileSpike {
-		if !c.OutlookLab || !c.MAPISpike || c.ZimbraOrigin == "" {
+		if !c.OutlookLab || !c.MAPISpike || c.ZimbraOrigin == "" && c.JMAPSessionURL == "" {
 			return errors.New("Outlook profile spike requires laboratory tracing and MAPI/backend spikes")
 		}
 		namespace, err := mapi.NewNamespace(c.DeploymentID)
@@ -182,7 +191,7 @@ func (c Config) Validate() error {
 	if c.OutlookLab && (c.CertFile == "" || c.KeyFile == "") {
 		return errors.New("Outlook laboratory tracing requires TLS")
 	}
-	if c.MAPISpike && c.ZimbraOrigin == "" {
+	if c.MAPISpike && c.ZimbraOrigin == "" && c.JMAPSessionURL == "" {
 		return errors.New("MAPI spike requires an authenticated backend")
 	}
 	host, port, err := net.SplitHostPort(c.Listen)
@@ -229,30 +238,52 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 	threshold, _ := ParseLogLevel(cfg.LogLevel)
 	logger = slog.New(thresholdHandler{logger.Handler(), threshold})
 	handler := Handler()
-	if cfg.ZimbraOrigin != "" {
+	if cfg.ZimbraOrigin != "" || cfg.JMAPSessionURL != "" {
 		if cfg.CertFile == "" {
 			return errors.New("backend authentication requires frontend TLS")
 		}
-		backend, err := zimbra.New(zimbra.Config{Origin: cfg.ZimbraOrigin})
-		if err != nil {
-			return err
-		}
-		defer backend.Close()
 		mux := http.NewServeMux()
 		frontend := ews.New()
+		var backend core.Authenticator
 		var store *sqlite.Store
 		if cfg.StorePath != "" {
-			store, err = sqlite.Open(ctx, cfg.StorePath)
+			opened, err := sqlite.Open(ctx, cfg.StorePath)
 			if err != nil {
 				return err
 			}
+			store = opened
 			defer store.Close()
-			frontend, err = NewPersistentZimbraEWS(ctx, store, cfg.ZimbraOrigin, 200)
-			if err != nil {
-				return err
-			}
 			stopMaintenance := startJournalMaintenance(ctx, store, logger)
 			defer stopMaintenance()
+		}
+		instance := cfg.ZimbraOrigin
+		var notifications mapiNotificationJournal
+		if cfg.JMAPSessionURL != "" {
+			instance = cfg.JMAPSessionURL
+			client, err := jmap.NewWithDAV(instance, cfg.davConfig(), nil, store)
+			if err != nil {
+				return err
+			}
+			backend = client
+			frontend, err = newPersistentJMAPEWS(ctx, store, instance)
+			if err != nil {
+				return err
+			}
+			notifications = mapiNotificationJournal{store, instance, jmapProjectionRefresh(store, instance)}
+		} else {
+			client, err := zimbra.New(zimbra.Config{Origin: instance})
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+			backend = client
+			if store != nil {
+				frontend, err = NewPersistentZimbraEWS(ctx, store, instance, 200)
+				if err != nil {
+					return err
+				}
+				notifications = newMAPINotificationJournal(store, instance)
+			}
 		}
 		mux.Handle("/EWS/Exchange.asmx", core.BasicTLS(backend, frontend.Serve))
 		discovery := core.BasicTLS(backend, autodiscover.Spike)
@@ -272,11 +303,11 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 					transport.EnableRAMStore()
 					transport.EnableNotificationWait(newMailboxWakeups())
 					if store != nil {
-						transport.EnableObjectNotifications(newMAPINotificationJournal(store, cfg.ZimbraOrigin))
-						transport.EnableNamedPropertyPersistence(bindMAPINamedProperties(store, cfg.ZimbraOrigin))
+						transport.EnableObjectNotifications(notifications)
+						transport.EnableNamedPropertyPersistence(bindMAPINamedProperties(store, instance))
 						if cfg.MAPIPublicZimbraFolder != "" {
 							if err := transport.EnablePublicZimbraStore(cfg.MAPIPublicZimbraFolder, store, func(ctx context.Context, scope core.Scope) (string, error) {
-								mailbox, err := store.BindMailbox(ctx, scope, cfg.ZimbraOrigin)
+								mailbox, err := store.BindMailbox(ctx, scope, instance)
 								return mailbox.MailboxID, err
 							}); err != nil {
 								return fmt.Errorf("invalid MAPI public Zimbra root: %w", err)
@@ -284,7 +315,7 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 						}
 						if cfg.MAPIPersistentReplica {
 							transport.EnableReplicaPersistence(store, func(ctx context.Context, scope core.Scope) (string, error) {
-								mailbox, err := store.BindMailbox(ctx, scope, cfg.ZimbraOrigin)
+								mailbox, err := store.BindMailbox(ctx, scope, instance)
 								return mailbox.MailboxID, err
 							})
 						}
@@ -305,8 +336,8 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 									transport.EnablePrivateOutlookConfiguration()
 								}
 								if store != nil {
-									transport.EnableMailDrafts(MailDraftCreator{store: store, backendInstance: cfg.ZimbraOrigin})
-									transport.EnableMailDraftSending(NewMailSender(store, cfg.ZimbraOrigin))
+									transport.EnableMailDrafts(MailDraftCreator{store: store, backendInstance: instance})
+									transport.EnableMailDraftSending(NewMailSender(store, instance))
 								}
 								if cfg.MAPIHierarchyImport {
 									transport.EnableHierarchyImport()
@@ -385,20 +416,6 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 			health.ServeHTTP(w, r)
 		}))
 		handler = mux
-	} else if cfg.JMAPSessionURL != "" {
-		backend, err := jmap.New(cfg.JMAPSessionURL, nil)
-		if err != nil {
-			return err
-		}
-		store, err := sqlite.Open(ctx, cfg.StorePath)
-		if err != nil {
-			return err
-		}
-		defer store.Close()
-		handler, err = jmapEWS(ctx, handler, backend, store, cfg.JMAPSessionURL)
-		if err != nil {
-			return err
-		}
 	}
 	if cfg.OutlookLab {
 		handler = detailedLaboratoryTraceAtLevel(logger, handler, slog.LevelDebug, laboratoryTraceOptions{cfg.MAPIUnknownPropertyTrace, cfg.MAPISetPropertyTrace, cfg.MAPISynchronizationTrace, cfg.MAPISynchronizationOptionsTrace, cfg.MAPICreateFolderTrace, cfg.MAPISetListTrace, cfg.MAPICalendarReferenceSetTrace})

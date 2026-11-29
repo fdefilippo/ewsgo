@@ -27,7 +27,10 @@ longer than reopening a populated Outlook profile.
 
 The [JMAP Mail backend preview](docs/jmap.md) supports EWS synchronization,
 MIME and attachment downloads, and MIME submission when the server advertises
-JMAP Submission. MailCraft was qualified against an independent Cyrus endpoint.
+JMAP Submission. On Cyrus IMAP 3.10.2, lab tests also verified personal
+contacts and calendars through CalDAV/CardDAV, including recurring events
+and meeting replies with classic Outlook. See the guide for the tested
+Outlook modes and known limits.
 [Backend contract v1](docs/backend-contract-v1.md)
 
 The Zimbra backend includes `ewsgo-rules` for Outlook rules, receive folders
@@ -52,6 +55,10 @@ sudo systemctl enable --now ewsgo.service
 Point the EWS client to `https://gateway.example.org:8443/EWS/Exchange.asmx`
 and sign in with the backend account. [Zimbra setup](docs/zimbra.md) ·
 [JMAP setup](docs/jmap.md)
+
+For Cyrus, configure JMAP over HTTPS and provision the mailbox before setting
+up EWSGo. Configure an SMTP server for outgoing mail and SMTP-to-LMTP delivery
+for incoming mail. [Cyrus prerequisites](docs/jmap.md#cyrus-prerequisites)
 
 ## Build from source
 

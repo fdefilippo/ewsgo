@@ -10,6 +10,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"ewsgo/internal/core"
 )
@@ -98,10 +99,36 @@ func TestSoftDeletedHierarchyThroughExecute(t *testing.T) {
 	}
 }
 
+func TestFolderModificationTimeMatchesObservedHierarchy(t *testing.T) {
+	f, _ := hierarchyTableFixture(t)
+	const tag = 0x30080040
+	faiRunOK(t, f, folderOperation(f.fids[Inbox], 4, 0, 3))
+	read := folderPropertiesOperation(4, 3, 1, tag)
+	if out, _ := f.run(read); !bytes.Equal(out[6:], append32([]byte{1, 0x0a}, PropertyNotFound)) {
+		t.Fatal("unobserved folder has a projected modification date")
+	}
+	table, _ := hierarchyTableOpen(t, f, 0x50)
+	for _, row := range table.rows {
+		if row[fixedContentsProperty(0x67480014)] != core.Integer(f.fids[Inbox]) {
+			continue
+		}
+		at, ok := row[fixedContentsProperty(tag)].(core.Timestamp)
+		if !ok {
+			t.Fatal("hierarchy Inbox date missing")
+		}
+		want := binary.LittleEndian.AppendUint64([]byte{0}, fileTime(time.Time(at)))
+		if out, _ := f.run(read); !bytes.Equal(out[6:], want) {
+			t.Fatal("direct Inbox date differs from hierarchy")
+		}
+		return
+	}
+	t.Fatal("hierarchy Inbox row missing")
+}
+
 func TestHierarchyTableRowsDepthSnapshotAndReconnect(t *testing.T) {
 	f, b := hierarchyTableFixture(t)
 	table, store := hierarchyTableOpen(t, f, 0x50)
-	tags := []uint32{0x67480014, 0x67490014, 0x3001001f, 0x66380003, 0x360a000b, 0x65e00102, 0x674a0014, folderEntryIDTag, parentFolderEntryIDTag}
+	tags := []uint32{0x67480014, 0x67490014, 0x3001001f, 0x66380003, 0x360a000b, 0x65e00102, 0x674a0014, folderEntryIDTag, parentFolderEntryIDTag, 0x0ff90102, 0x0ffa0102}
 	f.run(tableColumnsWire(2, tags...))
 	out, _ := f.run(tableQueryWire(2, 1, 1, 65535))
 	rows := decodeTableRows(t, out, tags)
@@ -123,6 +150,11 @@ func TestHierarchyTableRowsDepthSnapshotAndReconnect(t *testing.T) {
 		key := store.hierarchyXID(r[0].(uint64))
 		if !bytes.Equal(r[5].([]byte), key[:]) {
 			t.Fatal("source key mismatch")
+		}
+		recordKey, ok := r[9].([]byte)
+		storeKey, storeOK := r[10].([]byte)
+		if !ok || !storeOK || !bytes.Equal(recordKey, r[7].([]byte)) || !bytes.Equal(storeKey, view.binding.mailboxGUID[:]) {
+			t.Fatal("hierarchy record keys do not match folder and store identity")
 		}
 		for i := range 2 {
 			fid, err := parseFolderEntryID(r[7+i].([]byte), view.binding.mailboxGUID, store.replica)

@@ -28,6 +28,9 @@ var (
 // Opening a scope is not itself authentication or authorization.
 type Scope struct{ Backend, Account string }
 type ID string
+
+// Revision identifies an observed backend version. Some backends use an
+// opaque validator rather than a counter. Ordering requires a specific contract.
 type Revision uint64
 type Cursor string
 type Kind uint8

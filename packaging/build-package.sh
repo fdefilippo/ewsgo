@@ -103,6 +103,9 @@ esac
 /usr/bin/ewsgo -help > "$work/help" 2>&1
 grep -q -- '-zimbra-origin' "$work/help"
 grep -q -- '-config' "$work/help"
+grep -q -- '-jmap-session-url' "$work/help"
+grep -q -- '-caldav-url' "$work/help"
+grep -q -- '-carddav-url' "$work/help"
 cmp "$unit_dir/ewsgo.service" "$packaging/ewsgo.service"
 cmp /etc/ewsgo/ewsgo.yaml "$packaging/ewsgo.yaml"
 test "$(stat -c '%a %U %G' /var/lib/ewsgo)" = '700 ewsgo ewsgo'
@@ -112,6 +115,7 @@ cmp "$package_doc/README.md" "$input/README.md"
 cmp "$package_doc/README.it.md" "$input/README.it.md"
 cmp "$package_doc/assets/ewsgo-logo.png" "$input/assets/ewsgo-logo.png"
 cmp "$package_doc/docs/zimbra.md" "$input/docs/zimbra.md"
+cmp "$package_doc/docs/jmap.md" "$input/docs/jmap.md"
 cp -f "$package" "$output/"
 cd "$output"
 sha256sum "${package##*/}" > SHA256SUMS

@@ -3,7 +3,10 @@
 
 package core
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type MeetingMessageKind uint8
 
@@ -18,14 +21,23 @@ const (
 var (
 	MeetingMessageType       = Key{Set: "f8b556e0-5d21-4ce8-9043-05e3d3dd7b90", Name: "meetingMessageType"}
 	MeetingMessageUID        = Key{Set: "f8b556e0-5d21-4ce8-9043-05e3d3dd7b90", Name: "meetingMessageUID"}
+	MeetingMessageOrganizer  = Key{Set: MeetingMessageType.Set, Name: "meetingMessageOrganizer"}
 	MeetingMessageStart      = Key{Set: MeetingMessageType.Set, Name: "meetingMessageStart"}
 	MeetingMessageEnd        = Key{Set: MeetingMessageType.Set, Name: "meetingMessageEnd"}
 	MeetingMessageLocation   = Key{Set: MeetingMessageType.Set, Name: "meetingMessageLocation"}
 	MeetingMessageAllDay     = Key{Set: MeetingMessageType.Set, Name: "meetingMessageAllDay"}
 	MeetingMessageSequence   = Key{Set: MeetingMessageType.Set, Name: "meetingMessageSequence"}
 	MeetingCalendarProcessed = Key{Set: MeetingMessageType.Set, Name: "meetingCalendarProcessed"}
+	MeetingClientProcessed   = Key{Set: MeetingMessageType.Set, Name: "meetingClientProcessed"}
 	MeetingResponseRequested = Key{Set: MeetingMessageType.Set, Name: "meetingResponseRequested"}
+	OwnerAppointmentID       = Key{Set: MeetingMessageType.Set, Name: "ownerAppointmentID"}
 )
+
+// MeetingProcessingWriter records client-side processing of an existing
+// meeting message independently of the native calendar or an RSVP.
+type MeetingProcessingWriter interface {
+	MarkMeetingMessageProcessed(context.Context, ID, Revision) (Object, error)
+}
 
 type MeetingAttendee struct {
 	Address  string
@@ -39,13 +51,15 @@ type MeetingParticipation struct {
 }
 
 type AppointmentMeeting struct {
-	Organizer       MeetingAttendee
-	Participants    []MeetingParticipation
-	OwnerOrganizer  bool
-	OwnerReply      MeetingReplyChoice
-	InvitationSent  bool
-	RequestResponse bool
-	Sequence        uint32
+	Organizer         MeetingAttendee
+	Participants      []MeetingParticipation
+	OwnerOrganizer    bool
+	OwnerReply        MeetingReplyChoice
+	OwnerReplyTime    time.Time
+	CanSaveOwnerReply bool
+	InvitationSent    bool
+	RequestResponse   bool
+	Sequence          uint32
 }
 
 type MeetingInvitation struct {
@@ -89,6 +103,11 @@ type MeetingReply struct {
 
 type MeetingReplyBackend interface {
 	StageMeetingReply(context.Context, Object, MeetingReply) (SendAttempt, error)
+}
+
+// LocalMeetingReplyWriter saves the attendee's choice without notifying the organizer.
+type LocalMeetingReplyWriter interface {
+	SaveLocalMeetingReply(context.Context, Object, MeetingReplyChoice, time.Time) (Appointment, error)
 }
 
 // MeetingAppointmentReader locates a native meeting in the authorized folder

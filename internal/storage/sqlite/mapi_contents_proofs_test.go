@@ -88,6 +88,7 @@ func TestMAPIUploadProofMigratesVersionTwenty(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = store.db.ExecContext(ctx, `
+		DROP TABLE mapi_draft_replacements;
 		DROP TABLE mapi_message_moves;
 		DROP TABLE mapi_message_imports;
 		ALTER TABLE mapi_upload_proofs DROP COLUMN normal_before;
@@ -96,6 +97,8 @@ func TestMAPIUploadProofMigratesVersionTwenty(t *testing.T) {
 		DROP TABLE mapi_public_read_state;
 		DROP TABLE mapi_permission_members;
 		ALTER TABLE native_projection DROP COLUMN fingerprint;
+		DROP TABLE dav_collection_members;
+		DROP TABLE dav_collection_checkpoints;
 		PRAGMA user_version = 20;
 	`); err != nil {
 		t.Fatal(err)

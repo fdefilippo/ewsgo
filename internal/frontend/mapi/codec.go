@@ -270,6 +270,8 @@ type Operation struct {
 	MailDraftSet                bool
 	ContactSet                  bool
 	AppointmentSet              bool
+	MeetingProcessedSet         *bool
+	MeetingMessageSet           bool
 	ImportMessageSet            bool
 	DeletePropertyTags          []uint32
 	FAIDeletes                  *faiDeleteRequest
@@ -968,6 +970,15 @@ func (v ROPBuffer) decodeReadStateOperations(ost, hierarchy, create, metadata, s
 			}
 			op.DeletePropertyTags = tags
 		case ropSetProperties, ropSetPropertiesNoReplicate:
+			if ramStore && calendar && len(r.data)-r.pos >= 8 &&
+				binary.LittleEndian.Uint16(r.data[r.pos+2:]) == 1 && binary.LittleEndian.Uint32(r.data[r.pos+4:]) == meetingProcessedTag {
+				value, err := parseMeetingProcessedSet(&r)
+				if err != nil {
+					return nil, err
+				}
+				op.MeetingProcessedSet = &value
+				break
+			}
 			setError := func(err error) error {
 				var unsupported unsupportedOperation
 				if setListTrace && errors.Is(err, ErrUnsupported) {
@@ -975,11 +986,26 @@ func (v ROPBuffer) decodeReadStateOperations(ost, hierarchy, create, metadata, s
 						unsupported.label = currentLabel
 					}
 					if unsupported.label == currentLabel {
-						unsupported.setList = inspectSetListOperation(v.Operations[start:], len(v.Handles))
+						var target serverObject
+						if importObjects != nil {
+							target, _ = importObjects.lookup(v.Handles[op.Input], op.Logon)
+						}
+						unsupported.setList = inspectSetListTarget(v.Operations[start:], len(v.Handles), target)
 						return unsupported
 					}
 				}
 				return err
+			}
+			if calendar && importObjects != nil {
+				object, code := importObjects.lookup(v.Handles[op.Input], op.Logon)
+				if code == 0 && object.message != nil && object.message.meetingProcessEdit {
+					values, err := parseMeetingMessageSet(&r)
+					if err != nil {
+						return nil, setError(err)
+					}
+					op.FAISet, op.MeetingMessageSet = values, true
+					break
+				}
 			}
 			if calendar && collector && importObjects != nil {
 				object, code := importObjects.lookup(v.Handles[op.Input], op.Logon)

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"regexp"
 )
@@ -14,6 +15,13 @@ import (
 var sendIntentID = regexp.MustCompile(`^[a-z2-7]{26}$`)
 
 func ValidSendIntentID(id string) bool { return sendIntentID.MatchString(id) }
+
+// SubmissionMessageID gives a generated Message-ID a stable identity across
+// retries of the same submission when the original MIME omitted the header.
+func SubmissionMessageID(intent string) string {
+	digest := sha256.Sum256([]byte("ewsgo-sent-message:" + intent))
+	return hex.EncodeToString(digest[:16]) + "@ewsgo.invalid"
+}
 
 // DraftSendKey identifies a saved native draft revision within one mailbox.
 func DraftSendKey(draft ID, revision Revision) [32]byte {

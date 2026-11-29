@@ -34,6 +34,7 @@ func (t *SessionTransport) Directory(w http.ResponseWriter, r *http.Request, ses
 	var names DNToMId
 	var props GetProps
 	var resolve resolveNamesRequest
+	var specialTable specialTableRequest
 	var tooManyProperties bool
 	switch op {
 	case "Bind":
@@ -72,6 +73,14 @@ func (t *SessionTransport) Directory(w http.ResponseWriter, r *http.Request, ses
 			code = 12
 		} else {
 			resolve = v
+		}
+	case "GetSpecialTable":
+		if !t.nativeDirectory {
+			code = 5
+		} else if v, err := parseSpecialTable(data); err != nil {
+			code = 12
+		} else {
+			specialTable = v
 		}
 	case "PING":
 		if len(data) != 0 {
@@ -158,6 +167,8 @@ func (t *SessionTransport) Directory(w http.ResponseWriter, r *http.Request, ses
 		if recorder, ok := w.(interface{ RecordDirectoryResult(int, int) }); ok {
 			recorder.RecordDirectoryResult(len(resolve.names), matched)
 		}
+	case "GetSpecialTable":
+		body = specialTableResponse(specialTable, state.codePage)
 	case "Unbind":
 		body = append32(append32(append32(nil, 0), 1), 0) // NSPI UnbindSuccess (MS-OXCDATA 2.5).
 	}

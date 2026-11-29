@@ -54,6 +54,7 @@ var folderFields = map[string]string{
 	"folder:FolderId": "FolderId", "folder:ParentFolderId": "ParentFolderId",
 	"folder:DisplayName": "DisplayName", "folder:FolderClass": "FolderClass",
 	"folder:TotalCount": "TotalCount", "folder:UnreadCount": "UnreadCount",
+	"folder:EffectiveRights": "EffectiveRights",
 }
 
 var itemFields = map[string]string{

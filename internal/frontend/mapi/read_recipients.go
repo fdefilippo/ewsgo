@@ -72,11 +72,11 @@ func readOpenedRecipients(ctx context.Context, session core.Session, objects *ma
 	if err != nil {
 		return fail(storeError(err))
 	}
-	recipients := row.object.Recipients
+	recipients, meeting, organizer := openedRecipientRows(row)
 	if len(recipients) > core.MaxMailContentMessages {
 		return fail(NotSupported)
 	}
-	if object.message.mailDraft == nil && digestRecipients(recipients) != object.message.recipientDigest {
+	if object.message.mailDraft == nil && digestRecipients(row.object.Recipients) != object.message.recipientDigest {
 		return fail(recipientListChanged)
 	}
 	request := op.ReadRecipients
@@ -97,7 +97,6 @@ func readOpenedRecipients(ctx context.Context, session core.Session, objects *ma
 		return fail(PropertyNotFound)
 	}
 	response := append(fail(0), 0)
-	meeting, organizer := hasCalendarRecipientRows(row), receivedMeetingOrganizer(row)
 	for i := start; i < len(ids) && response[6] < 255; i++ {
 		wire, ok := encodeMessageRecipient(recipients[i], meeting, organizer && i == 0)
 		if !ok {

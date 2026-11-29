@@ -177,7 +177,7 @@ func parseMailUpdates(updates node) (mailUpdates, error) {
 	return result, nil
 }
 
-func (h *Handler) updateMailItems(ctx context.Context, op node, session core.Session) []node {
+func (h *Handler) updateWritableItems(ctx context.Context, op node, session core.Session) []node {
 	const operation = "UpdateItem"
 	resolution := op.attr("ConflictResolution")
 	disposition := op.attr("MessageDisposition")

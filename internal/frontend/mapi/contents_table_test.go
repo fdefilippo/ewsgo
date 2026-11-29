@@ -145,7 +145,7 @@ func TestContentsTableCodecAndWholeBatchRejection(t *testing.T) {
 	for _, bad := range [][]byte{
 		{5, 4, 1, 2, 0x22}, {5, 4, 1, 2, 0x18}, {5, 4, 1, 2, 0x80},
 		{5, 4, 1, 4, 0x10}, {5, 4, 4, 2, 0x10}, {0x12, 4, 2, 2, 1, 0, 3, 0, 7, 0xe},
-		tableColumnsWire(2), tableColumnsWire(2, 0x370000), tableColumnsWire(2, 0x37000a), tableColumnsWire(2, 0x373003),
+		tableColumnsWire(2), tableColumnsWire(2, 0x370000), tableColumnsWire(2, 0x37000a), tableColumnsWire(2, 0x37300b),
 		tableQueryWire(2, 4, 1, 2), tableQueryWire(2, 0, 2, 2), tableQueryWire(2, 0, 1, 0), tableSeekWire(2, 3, 1),
 		{0x13, 4, 2}, {0x14, 4, 2}, {0x4f, 4, 2},
 	} {

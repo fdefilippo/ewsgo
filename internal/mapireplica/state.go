@@ -73,18 +73,19 @@ type IDRange struct {
 }
 
 type Snapshot struct {
-	Version         Version
-	Bindings        []Binding
-	Reserved        []IDRange
-	Projection      []Projection
-	FAI             FAIState
-	Drafts          []DraftPlacement
-	Spooler         []SpoolerEntry
-	FolderValues    []FolderValue
-	FolderCreations []FolderCreation
-	ForeignReplicas [][16]byte
-	MessageMoves    []MessageMove
-	MessageImports  []MessageImport
+	Version           Version
+	Bindings          []Binding
+	Reserved          []IDRange
+	Projection        []Projection
+	FAI               FAIState
+	Drafts            []DraftPlacement
+	DraftReplacements []DraftReplacement
+	Spooler           []SpoolerEntry
+	FolderValues      []FolderValue
+	FolderCreations   []FolderCreation
+	ForeignReplicas   [][16]byte
+	MessageMoves      []MessageMove
+	MessageImports    []MessageImport
 }
 
 // Bindings allocate above the previous high-water mark. ReservedBindings
@@ -100,6 +101,9 @@ type Mutation struct {
 	FAI                  *FAIChanges
 	Drafts               []DraftPlacement
 	ForgetDrafts         []uint64
+	DraftReplacement     *DraftReplacement
+	ReplacementTarget    core.ID
+	CancelReplacement    bool
 	Spooler              *SpoolerEntry
 	ForgetSpooler        uint64
 	ResolveSpooler       uint64
@@ -232,6 +236,17 @@ type DraftPlacement struct {
 	NativeID, CopyOf   core.ID
 	SubmissionRevision core.Revision
 	TrashPending       bool
+}
+
+const MaxDraftReplacements = 256
+
+// DraftReplacement is an unacknowledged MIME edit of a bound message.
+type DraftReplacement struct {
+	Counter, Folder      uint64
+	NativeFolder, Source core.ID
+	Revision             core.Revision
+	Reference            string
+	Digest               [32]byte
 }
 
 type FAIObject struct {

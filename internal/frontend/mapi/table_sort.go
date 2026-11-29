@@ -83,6 +83,11 @@ func tableSortSchema(table *contentsTable, p contentsProperty) bool {
 			return false
 		}
 	}
+	// Message tables can sort by PidTagSearchKey even when some rows do
+	// not project it. Missing keys compare as absent, as for other sort keys.
+	if p == fixedContentsProperty(0x300b0102) && table.attachmentMessage == nil {
+		return true
+	}
 	if p == fixedContentsProperty(0x67480014) || p == fixedContentsProperty(0x674a0014) {
 		return true
 	}
@@ -103,8 +108,25 @@ func tableSortSchema(table *contentsTable, p contentsProperty) bool {
 		}
 		return false
 	}
-	if table.special == core.CalendarFolder && appointmentContentsSchema(false)(p) {
+	// A native meeting message in a normal mail table projects its calendar
+	// identity and processing fields. Ordinary messages have absent cells.
+	if table.special == 0 && !table.associated && table.search == nil && table.attachmentMessage == nil && meetingMailTableProperty(p) {
 		return true
+	}
+	if table.special == core.CalendarFolder {
+		if appointmentContentsSchema(false)(p) {
+			return true
+		}
+		// A Calendar contents snapshot contains the native appointment projection.
+		// A registered optional named field outside that projection has no value.
+		if table.search == nil && table.attachmentMessage == nil && p.name != (propertyName{}) && contentsScalarType(p.kind) {
+			for _, field := range calendarProperties {
+				if field.property.name == p.name {
+					return false // The client supplied a wrong type for a projected field.
+				}
+			}
+			return true
+		}
 	}
 	return contentsProjectionSchema(!table.associated, table.associated)(p)
 }
@@ -143,7 +165,10 @@ func bindTableSort(table *contentsTable, names *namedPropertyRegistry, q *tableS
 		// missing cells as such and let subsequent keys decide their order.
 		absentCreationTime := p == fixedContentsProperty(0x30070040) && !table.associated &&
 			table.attachmentMessage == nil && table.flags&tableSoftDeletes == 0
-		if p.kind != 0x301f && !tableSortSchema(table, p) && !absentCreationTime {
+		// The complete local FAI snapshot sorts missing named cells even
+		// when their type is outside the FAI read and write schema.
+		associatedNamedKey := table.associated && p.name != (propertyName{})
+		if p.kind != 0x301f && !tableSortSchema(table, p) && !absentCreationTime && !associatedNamedKey {
 			return nil, key.tag, core.ErrUnsupported
 		}
 		keys = append(keys, boundTableSort{property: p, descending: key.order == 1, maximum: key.order == 4})

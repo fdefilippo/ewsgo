@@ -54,7 +54,7 @@ func TestCreateAssociatedNavigationLinkThroughExecute(t *testing.T) {
 	f.transport.EnableUnknownPropertyTrace()
 	f.transport.EnableSynchronizationOptionsTrace()
 	fid := f.fids[Inbox]
-	const folderType, ordinal, group = 0x684f0102, 0x684b0102, 0x6851001f
+	const folderType, ordinal, group, groupType = 0x684f0102, 0x684b0102, 0x6851001f, 0x68920003
 	kind := core.Binary{0, 4, 3, 2, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46}
 	base := store.allocator.contents.used
 	create := createAssociatedWire(1, 3, fid, 1)
@@ -79,6 +79,7 @@ func TestCreateAssociatedNavigationLinkThroughExecute(t *testing.T) {
 			{0x001a001f, core.Text("IPM.Microsoft.WunderBar.Link")},
 			{ordinal, core.Binary{order}},
 			{folderType, kind},
+			{groupType, core.Integer(0)},
 		}
 	}
 	discarded := stage(props(0))
@@ -108,6 +109,9 @@ func TestCreateAssociatedNavigationLinkThroughExecute(t *testing.T) {
 	faiRunOK(t, f, openMessageOperation(4, 1, 3, fid, first, 1252, 0))
 	if actual := faiRunOK(t, f, getSpecificWire(3, folderType))[6:]; !bytes.Equal(actual, want) {
 		t.Fatal("Reopening the saved link lost its folder type")
+	}
+	if actual := faiRunOK(t, f, getSpecificWire(3, groupType))[6:]; !bytes.Equal(actual, []byte{0, 0, 0, 0, 0}) {
+		t.Fatal("Reopening the saved link lost its group type")
 	}
 	faiRunOK(t, f, []byte{1, 4, 3})
 

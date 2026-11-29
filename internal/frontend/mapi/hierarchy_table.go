@@ -89,14 +89,17 @@ func captureHierarchyTable(ctx context.Context, session core.Session, binding st
 		values := contentsValues{}
 		putContentsValue(values, 0x67480014, core.Integer(f.fid))
 		putContentsValue(values, 0x67490014, core.Integer(f.parent))
-		putContentsValue(values, folderEntryIDTag, core.Binary(marshalFolderEntryID(binding.mailboxGUID, store.replica, f.fid)))
+		entry := core.Binary(marshalFolderEntryID(binding.mailboxGUID, store.replica, f.fid))
+		putContentsValue(values, folderEntryIDTag, entry)
+		putContentsValue(values, recordKeyTag, entry)
+		putContentsValue(values, storeRecordKeyTag, core.Binary(binding.mailboxGUID[:]))
 		putContentsValue(values, parentFolderEntryIDTag, core.Binary(marshalFolderEntryID(binding.mailboxGUID, store.replica, f.parent)))
 		putContentsValue(values, 0x3001001f, core.Text(f.name))
 		putContentsValue(values, 0x66380003, core.Integer(children[f.fid]))
 		putContentsValue(values, 0x360a000b, core.Bool(children[f.fid] > 0))
 		putContentsValue(values, 0x65e00102, core.Binary(append([]byte(nil), f.sourceKey[:]...)))
 		putContentsValue(values, 0x65e20102, core.Binary([]byte(f.changeKey)))
-		putContentsValue(values, 0x30080040, core.Timestamp(f.modified))
+		putContentsValue(values, folderModifiedTag, core.Timestamp(f.modified))
 		putContentsValue(values, 0x36010003, core.Integer(childFolderType(f.search)))
 		// Native descendants of the IPM subtree are ordinary folders.
 		if f.native != "" && f.native != store.root && !f.search {
@@ -126,8 +129,12 @@ func captureHierarchyTable(ctx context.Context, session core.Session, binding st
 				nanos := int64(aggregate.committed%10000000) * 100
 				putContentsValue(values, 0x670a0040, core.Timestamp(time.Unix(seconds, nanos).UTC()))
 				putContentsValue(values, 0x670b0003, core.Integer(aggregate.removed))
-				if shared || marker.UntypedCount {
+				typed := typedFolderCounts(f.containerClass)
+				if shared || marker.UntypedCount || typed && !f.counts.present[0] {
 					putContentsValue(values, 0x36020003, core.Integer(aggregate.count))
+				}
+				if typed && !f.counts.present[1] {
+					putContentsValue(values, 0x36030003, core.Integer(0))
 				}
 			case ctx.Err() != nil:
 				return fail(ctx.Err())
@@ -138,7 +145,7 @@ func captureHierarchyTable(ctx context.Context, session core.Session, binding st
 		if f.containerClass != "" {
 			putContentsValue(values, 0x3613001f, core.Text(f.containerClass))
 		}
-		used += 1224 + 2*(64+folderEntryIDBytes) + 3*(len(f.name)+len(f.containerClass))
+		used += 1224 + 2*(64+folderEntryIDBytes) + 2*64 + 16 + 3*(len(f.name)+len(f.containerClass))
 		if used > 2*maxHierarchyBytes {
 			return fail(core.ErrUnsupported)
 		}

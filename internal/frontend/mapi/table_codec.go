@@ -102,14 +102,7 @@ func parseTableOperation(r *reader, op *Operation, handles int) error {
 		q.columns = make([]uint32, n)
 		for i := range q.columns {
 			tag := binary.LittleEndian.Uint32(wire[i*4:])
-			switch uint16(tag) {
-			case 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0b, 0x0d, 0x14,
-				0x1e, 0x1f, 0x40, 0x48, 0xfb, 0xfd, 0xfe, 0x102,
-				0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1014,
-				0x101e, 0x101f, 0x1040, 0x1048, 0x1102, 0x301e, 0x301f:
-				// MS-OXCDATA property types are valid column descriptors.
-				// Missing values are reported by the row encoder per cell.
-			default:
+			if !validTableColumnType(uint16(tag)) {
 				q.rejection = tableProfileRejection{reason: tableColumnType, tag: tag}
 				return ErrUnsupported
 			}
@@ -194,4 +187,18 @@ func parseTableOperation(r *reader, op *Operation, handles int) error {
 		q.bookmark = r.take(int(binary.LittleEndian.Uint16(size))) // Opaque collapse state.
 	}
 	return r.err
+}
+
+func validTableColumnType(kind uint16) bool {
+	// The instance flag selects one value of a valid multivalued column.
+	// A flat view reports missing instance values per cell.
+	if kind&0x3000 == 0x3000 {
+		return contentsMultiValueType(kind &^ 0x2000)
+	}
+	switch kind {
+	case 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0b, 0x0d, 0x14,
+		0x1e, 0x1f, 0x40, 0x48, 0xfb, 0xfd, 0xfe, 0x102:
+		return true
+	}
+	return contentsMultiValueType(kind)
 }

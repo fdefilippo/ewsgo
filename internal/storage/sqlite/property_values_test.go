@@ -191,6 +191,7 @@ func TestPropertyRevisionsContinueAfterVersionTwoMigration(t *testing.T) {
 		t.Fatalf("empty advancing page: %+v, %v", empty, err)
 	}
 	if _, err := store.db.ExecContext(ctx, `
+		DROP TABLE mapi_draft_replacements;
 		DROP TABLE mapi_message_moves;
 		DROP TABLE mapi_message_imports;
 		DROP TABLE mapi_upload_proofs;
@@ -224,6 +225,8 @@ func TestPropertyRevisionsContinueAfterVersionTwoMigration(t *testing.T) {
 		DROP TABLE mapi_spooler;
 		DROP TABLE mapi_public_read_state;
 		DROP TABLE mapi_permission_members;
+		DROP TABLE dav_collection_members;
+		DROP TABLE dav_collection_checkpoints;
 		PRAGMA user_version = 2;
 	`); err != nil {
 		t.Fatal(err)

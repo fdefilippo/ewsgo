@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+
+	"ewsgo/internal/core"
 )
 
 const maxSetListDiagnosticProperties = 16
@@ -20,10 +22,26 @@ type SetListDiagnostic struct {
 	state                        byte
 	tags                         [maxSetListDiagnosticProperties]uint32
 	low, high, reserved, visited uint8
+	target                       string
+	meetingFields                []string
 }
 
 func (SetListDiagnostic) String() string   { return "SetListDiagnostic{redacted}" }
 func (SetListDiagnostic) GoString() string { return "SetListDiagnostic{redacted}" }
+
+func (d SetListDiagnostic) MeetingFields() (string, []string) {
+	return d.target, d.meetingFields
+}
+
+var meetingSetDiagnosticFields = map[contentsProperty]string{
+	calendarSearchNamed(appointmentResponse, 0x0003).property:                               "response_status",
+	calendarSearchNamed(core.Key{Set: appointmentPropertySet, ID: 0x8205}, 0x0003).property: "busy_status",
+	calendarSearchNamed(core.Key{Set: appointmentPropertySet, ID: 0x8220}, 0x0040).property: "reply_time",
+	calendarSearchNamed(core.Key{Set: appointmentPropertySet, ID: 0x8230}, 0x001f).property: "reply_name",
+	calendarSearchNamed(core.Key{Set: serverProcessed.Set, ID: 0x0015}, 0x0003).property:    "client_intent",
+	calendarSearchNamed(serverProcessed, 0x000b).property:                                   "server_processed",
+	calendarSearchNamed(serverProcessing, 0x0003).property:                                  "server_processing",
+}
 
 func (d SetListDiagnostic) Fields() (inspection string, tags []string, visited, high, reserved string) {
 	inspection = "none"
@@ -64,6 +82,10 @@ func InspectSetList(data []byte) SetListDiagnostic {
 // The store decoder may also supply the exact boundary of an unsupported
 // SetProperties following an already decoded prefix. Never search for opcodes.
 func inspectSetListOperation(ops []byte, handles int) SetListDiagnostic {
+	return inspectSetListTarget(ops, handles, serverObject{})
+}
+
+func inspectSetListTarget(ops []byte, handles int, object serverObject) SetListDiagnostic {
 	bad := SetListDiagnostic{state: 1}
 	if len(ops) == 0 || !isSetPropertiesROP(ops[0]) {
 		return SetListDiagnostic{}
@@ -80,6 +102,9 @@ func inspectSetListOperation(ops []byte, handles int) SetListDiagnostic {
 	}
 	r := reader{data: ops[7 : 5+size]}
 	d := SetListDiagnostic{state: 4}
+	if m := object.message; m != nil {
+		d.target = messageHandleClass(m)
+	}
 	for range count {
 		tag := r.u32()
 		if r.err != nil {
@@ -91,6 +116,12 @@ func inspectSetListOperation(ops []byte, handles int) SetListDiagnostic {
 			d.reserved++
 		case id >= 0x8000:
 			d.high++
+			if d.target != "" && object.binding.store != nil {
+				property, err := resolveContentsIdentity(tag, &object.binding.store.named)
+				if label := meetingSetDiagnosticFields[property]; err == nil && label != "" {
+					d.meetingFields = append(d.meetingFields, label)
+				}
+			}
 		default:
 			d.tags[d.low] = tag
 			d.low++
@@ -116,6 +147,25 @@ func inspectSetListOperation(ops []byte, handles int) SetListDiagnostic {
 		return bad
 	}
 	return d
+}
+
+func messageHandleClass(m *openedMessage) string {
+	switch {
+	case m == nil:
+		return "other"
+	case m.appointmentDraft != nil:
+		return "calendar_edit"
+	case m.appointmentRevision != 0:
+		return "calendar"
+	case m.meetingProcessEdit:
+		return "meeting_message"
+	case m.mailDraft != nil:
+		return "mail_draft"
+	case m.draft != nil:
+		return "message_edit"
+	default:
+		return "message"
+	}
 }
 
 // Skip only documented scalar layouts. Strings are scanned for terminators,

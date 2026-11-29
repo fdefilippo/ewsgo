@@ -227,8 +227,11 @@ func TestRestoreValidatesOlderArchiveBeforeMigration(t *testing.T) {
 	}
 	defer conn.Close()
 	if _, err := conn.ExecContext(ctx, `
+		DROP TABLE mapi_draft_replacements;
 		DROP TABLE mapi_permission_members;
 		ALTER TABLE native_projection DROP COLUMN fingerprint;
+		DROP TABLE dav_collection_members;
+		DROP TABLE dav_collection_checkpoints;
 		PRAGMA user_version = 28;
 	`); err != nil {
 		t.Fatal(err)

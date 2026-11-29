@@ -164,7 +164,7 @@ func projectMailContentsAtDepth(o core.Object, depth int, budget *mailProjection
 		}
 		putContentsValue(result.values, 0x00390040, core.Timestamp(date.UTC()))
 	}
-	parser := mailProjectionParser{result: &result, budget: budget}
+	parser := mailProjectionParser{result: &result, budget: budget, meeting: nativeMeetingKind(o.Properties)}
 	if err := parser.part(h, message.Body, depth, true); err != nil {
 		return projectedMessage{}, err
 	}
@@ -187,11 +187,15 @@ func projectMailContentsAtDepth(o core.Object, depth int, budget *mailProjection
 		putContentsValue(result.values, messageRTFTag, core.Binary(parser.rtf))
 		putContentsValue(result.values, messageNativeBody, core.Integer(2))
 	}
-	if err := projectMailSenders(&result, message.Header); err != nil {
+	if err := projectMailSenders(&result, message.Header, o.Properties); err != nil {
 		return projectedMessage{}, err
 	}
-	if err := projectMessageRecipients(&result, o.Recipients); err != nil {
+	recipients, organizer := meetingMailRecipients(o)
+	if err := projectMessageRecipients(&result, recipients); err != nil {
 		return projectedMessage{}, err
+	}
+	if organizer {
+		projectMeetingRecipientFields(&result, recipients, true)
 	}
 	hasAttachments := len(result.attachments) != 0
 	putContentsValue(result.values, 0x0e1b000b, core.Bool(hasAttachments))
@@ -245,7 +249,7 @@ func projectMailFollowUp(values contentsValues, properties core.Properties) {
 	switch flag.Status {
 	case core.FollowUpMarked:
 		putContentsValue(values, flagStatusTag, core.Integer(2))
-		putContentsValue(values, followupIconTag, core.Integer(6)) // Red, as used by Gromox for an IMAP flag.
+		putContentsValue(values, followupIconTag, core.Integer(6)) // Red flag icon.
 	case core.FollowUpComplete:
 		putContentsValue(values, flagStatusTag, core.Integer(1))
 		if completed := flag.Complete.UTC(); completed.Year() >= 1601 && completed.Year() <= 9999 {
@@ -299,6 +303,8 @@ var senderNameTags = [...]uint32{0x0c1a001f, 0x0c1e001f, 0x0c1f001f, 0x5d01001f}
 
 const representingEntryTag = 0x00410102
 const senderEntryTag = 0x0c190102
+const representingSearchKeyTag = 0x003b0102
+const senderSearchKeyTag = 0x0c1d0102
 
 func smtpOneOffEntry(display, address string) core.Binary {
 	entry := append([]byte("\x00\x00\x00\x00"+oneOffProvider), 0, 0, 1, 0x80)
@@ -307,15 +313,18 @@ func smtpOneOffEntry(display, address string) core.Binary {
 	return append(entry, contentsUnicode(address)...)
 }
 
-func projectMailSenders(result *projectedMessage, header mail.Header) error {
+func projectMailSenders(result *projectedMessage, header mail.Header, properties core.Properties) error {
 	parser := mail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: mailCharsetReader}}
 	var from *mail.Address
+	meeting := nativeMeetingKind(properties) != 0
 	for _, item := range []struct {
-		name string
-		tags [4]uint32
+		name      string
+		tags      [4]uint32
+		entryTag  uint32
+		searchTag uint32
 	}{
-		{"From", representingNameTags},
-		{"Sender", senderNameTags},
+		{"From", representingNameTags, representingEntryTag, representingSearchKeyTag},
+		{"Sender", senderNameTags, senderEntryTag, senderSearchKeyTag},
 	} {
 		raw := header.Get(item.name)
 		var address *mail.Address
@@ -337,9 +346,22 @@ func projectMailSenders(result *projectedMessage, header mail.Header) error {
 		if item.name == "From" {
 			from = address
 		}
-		for i, value := range []string{address.Name, "SMTP", address.Address, address.Address} {
+		name := address.Name
+		if meeting && name == "" {
+			// FastTransfer must preserve the meeting sender's display name
+			// even when the original MIME only supplies a mailbox address.
+			name = address.Address
+		}
+		for i, value := range []string{name, "SMTP", address.Address, address.Address} {
 			putContentsValue(result.values, item.tags[i], core.Text(value))
 			result.bytes += 2*len(value) + 128
+		}
+		if meeting {
+			entry := smtpOneOffEntry(name, address.Address)
+			key := smtpSearchKey(address.Address)
+			putContentsValue(result.values, item.entryTag, entry)
+			putContentsValue(result.values, item.searchTag, key)
+			result.bytes += len(entry) + len(key) + 2*128
 		}
 	}
 	return nil
@@ -348,6 +370,8 @@ func projectMailSenders(result *projectedMessage, header mail.Header) error {
 type mailProjectionParser struct {
 	result       *projectedMessage
 	budget       *mailProjectionBudget
+	meeting      core.MeetingMessageKind
+	meetingBody  bool
 	plain        *string
 	html         []byte
 	rtf          []byte
@@ -416,6 +440,16 @@ func (p *mailProjectionParser) part(h textproto.MIMEHeader, input io.Reader, dep
 		return err
 	}
 	isBody := body && disposition != "attachment" && filename == ""
+	if isBody && media == "text/calendar" && p.meeting != 0 &&
+		strings.EqualFold(params["method"], meetingContentMethod(p.meeting)) {
+		if p.meetingBody {
+			return core.ErrUnsupported
+		}
+		// An already classified scheduling body supplies the Meeting object.
+		// Named files and attachments with explicit disposition remain files.
+		p.meetingBody = true
+		return nil
+	}
 	if isBody && media == "text/rtf" {
 		if p.rtf != nil {
 			return core.ErrUnsupported

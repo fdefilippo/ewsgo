@@ -327,7 +327,7 @@ func (d *contactDraft) save(ctx context.Context, session core.Session, object se
 	}
 	if err == nil && (updated.Identity.ID == "" || !creating && updated.Identity.ID != d.base.Identity.ID ||
 		updated.Identity.Parent != d.base.Identity.Parent || updated.Identity.Kind != d.base.Identity.Kind ||
-		updated.Identity.Revision == 0 || updated.Identity.Revision < d.base.Identity.Revision) {
+		updated.Identity.Revision == 0) {
 		err = core.ErrOutcomeUnknown
 	}
 	if err != nil {
@@ -377,7 +377,7 @@ func (d *contactDraft) refresh(ctx context.Context, session core.Session, object
 		return core.ErrOutcomeUnknown
 	}
 	for _, row := range snapshot.messages {
-		if (object.message.mid == 0 || row.mid == object.message.mid) && row.object.ID == d.base.Identity.ID && row.object.Revision >= d.base.Identity.Revision {
+		if (object.message.mid == 0 || row.mid == object.message.mid) && row.object.ID == d.base.Identity.ID && row.object.Revision == d.base.Identity.Revision {
 			object.message.mid = row.mid
 			d.refreshPending = false
 			return nil

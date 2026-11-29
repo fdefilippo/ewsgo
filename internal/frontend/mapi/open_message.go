@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -28,19 +29,23 @@ type openMessageRequest struct {
 }
 
 type openedMessage struct {
-	mid                uint64
-	includeSoftDeleted bool
-	codePage           uint32
-	recipientDigest    [32]byte
-	contentRevision    core.Integer
-	contentVersioned   bool
-	embedded           *embeddedMessageRef
-	calendarException  *draftAttachment
-	embeddedReadOnly   bool
-	draft              *faiDraft
-	mailDraft          *mailDraft
-	contactDraft       *contactDraft
-	appointmentDraft   *appointmentDraft
+	mid                   uint64
+	includeSoftDeleted    bool
+	codePage              uint32
+	recipientDigest       [32]byte
+	contentRevision       core.Integer
+	contentVersioned      bool
+	embedded              *embeddedMessageRef
+	calendarException     *draftAttachment
+	nativeException       *calendarExceptionRef
+	appointmentRevision   core.Revision
+	embeddedReadOnly      bool
+	draft                 *faiDraft
+	mailDraft             *mailDraft
+	contactDraft          *contactDraft
+	appointmentDraft      *appointmentDraft
+	meetingProcessEdit    bool
+	meetingProcessPending bool
 }
 
 func (s *ramStore) openedMessageScope(ctx context.Context, session core.Session, fid uint64, message openedMessage) (messageKey, folderKey, error) {
@@ -266,7 +271,8 @@ func openStoreMessage(ctx context.Context, session core.Session, state *contextS
 		contactEdit := editFAI && canWriteContact && store.isContactMID(request.mid)
 		_, canWriteAppointment := session.Mailbox().(core.AppointmentDetailsWriter)
 		appointmentEdit := editFAI && canWriteAppointment && store.isAppointmentMID(request.mid)
-		if local && !editFAI || !local && !editMail && !contactEdit && !appointmentEdit {
+		_, canMarkMeeting := session.Mailbox().(core.MeetingProcessingWriter)
+		if local && !editFAI || !local && !editMail && !contactEdit && !appointmentEdit && !canMarkMeeting {
 			return fail(accessDenied)
 		}
 	}
@@ -284,9 +290,18 @@ func openStoreMessage(ctx context.Context, session core.Session, state *contextS
 	if code != 0 {
 		return fail(code)
 	}
+	// The native invitation already projects these named properties. Its
+	// client must be able to resolve them before reading the properties.
+	if !row.associated && row.special == 0 && nativeMeetingKind(row.object.Properties) != 0 {
+		if err := registerMeetingNames(ctx, &store.named); err != nil {
+			return fail(storeError(err))
+		}
+	}
 	message.recipientDigest = digestRecipients(row.object.Recipients)
 	if row.special == 0 {
 		message.contentRevision, message.contentVersioned = row.object.Properties[core.ContentRevision].(core.Integer)
+	} else if row.special == core.CalendarFolder {
+		message.appointmentRevision = row.object.Revision
 	}
 	if row.associated && editFAI && (mode != 0 || isRuleOrganizer(row.object.Properties)) {
 		message.draft, err = store.editOpenedFAI(ctx, row)
@@ -319,8 +334,13 @@ func openStoreMessage(ctx context.Context, session core.Session, state *contextS
 			if err != nil && (mode == 1 || !errors.Is(err, core.ErrUnsupported)) {
 				return fail(faiError(err, false))
 			}
-		} else if mode == 1 {
-			return fail(accessDenied)
+		} else {
+			_, canMarkMeeting := session.Mailbox().(core.MeetingProcessingWriter)
+			message.meetingProcessEdit = canMarkMeeting && row.special == 0 && !message.includeSoftDeleted &&
+				message.contentVersioned && nativeMeetingKind(row.object.Properties) != 0
+			if mode == 1 && !message.meetingProcessEdit {
+				return fail(accessDenied)
+			}
 		}
 	}
 	handle, err := objects.allocator.handle()
@@ -383,14 +403,27 @@ func messageStatus(ctx context.Context, session core.Session, objects *mailboxOb
 		return reply(storeError(err))
 	}
 	defer lease.release()
-	row, err := store.readOpenedMessage(ctx, session, object.fid, openedMessage{mid: op.MessageStatusMID})
+	fid := object.fid
+	if op.ID == ropGetMessageStatus {
+		store.mu.Lock()
+		key := store.byMID[op.MessageStatusMID]
+		version := store.messages[key]
+		store.mu.Unlock()
+		// The Folder handle supplies the store. The MID identifies the
+		// appointment, even when the client asks through its Inbox handle.
+		if key.special == core.CalendarFolder && version.present {
+			fid = version.parent
+		}
+	}
+	row, err := store.readOpenedMessage(ctx, session, fid, openedMessage{mid: op.MessageStatusMID})
 	if err != nil {
 		return reply(storeError(err))
 	}
-	if row.associated || row.special != 0 || row.privateConfig || row.object.ID == "" {
+	calendarStatus := op.ID == ropGetMessageStatus && row.special == core.CalendarFolder
+	if row.associated || row.special != 0 && !calendarStatus || row.privateConfig || row.object.ID == "" {
 		return reply(PropertyNotFound)
 	}
-	// Active native mail has no remote-download or conflict state.
+	// Live native items have no remote-download or conflict state.
 	return append32(reply(0), 0)
 }
 
@@ -447,11 +480,11 @@ func openMessageResponse(rop, index byte, message messageRow, limit int) ([]byte
 		}
 		response = append(append(response, 4), encoded...) // TypedString, Unicode.
 	}
-	if len(object.Recipients) > core.MaxMailContentMessages {
+	recipients, meeting, organizer := openedRecipientRows(message)
+	if len(recipients) > core.MaxMailContentMessages {
 		return nil, NotSupported
 	}
-	response = binary.LittleEndian.AppendUint16(response, uint16(len(object.Recipients)))
-	meeting, organizer := hasCalendarRecipientRows(message), receivedMeetingOrganizer(message)
+	response = binary.LittleEndian.AppendUint16(response, uint16(len(recipients)))
 	if meeting {
 		response = binary.LittleEndian.AppendUint16(response, uint16(len(meetingRecipientColumns)))
 		for _, tag := range meetingRecipientColumns {
@@ -465,7 +498,7 @@ func openMessageResponse(rop, index byte, message messageRow, limit int) ([]byte
 		return nil, tableBufferTooSmall
 	}
 	rowCount := len(response) - 1
-	for index, recipient := range object.Recipients {
+	for index, recipient := range recipients {
 		if response[rowCount] == 255 {
 			break
 		}
@@ -504,8 +537,13 @@ func encodeMessageRecipient(recipient core.Recipient, meeting, organizer bool) (
 	}
 	flags := uint16(0x020b) // Unicode, email present, SMTP.
 	wire := append(binary.LittleEndian.AppendUint16(nil, flags), address...)
-	if recipient.DisplayName != "" {
-		name, ok := propertyString(recipient.DisplayName, 0x001f, 0)
+	displayName := recipient.DisplayName
+	if meeting {
+		displayName = meetingRecipientName(recipient)
+		flags |= 0x0080 | 0x0040 // Transport responsibility, shared transmittable name.
+	}
+	if displayName != "" {
+		name, ok := propertyString(displayName, 0x001f, 0)
 		if !ok {
 			return nil, false
 		}
@@ -549,6 +587,9 @@ func getOpenedMessageProperties(ctx context.Context, session core.Session, objec
 	if attachment := object.message.calendarException; attachment != nil {
 		return readCalendarExceptionProperties(ctx, session, object, op, diagnostic)
 	}
+	if object.message.nativeException != nil {
+		return readNativeCalendarExceptionProperties(ctx, session, object, op, diagnostic)
+	}
 	store := object.binding.store
 	request := *op.Properties
 	loadContents := (object.message.contentVersioned || object.message.mailDraft != nil) && slices.ContainsFunc(request.tags, messageContentPropertyTag)
@@ -589,6 +630,9 @@ func getOpenedMessageProperties(ctx context.Context, session core.Session, objec
 		meetingValues = make(contentsValues)
 		projectMeetingProperties(meetingValues, row.object.Properties)
 		store.projectMeetingDelivery(meetingValues, row.object, session.Identity())
+		if object.message.meetingProcessPending {
+			putContentsValue(meetingValues, meetingProcessedTag, core.Bool(true))
+		}
 	}
 	if op.ID == ropGetPropertiesAll || op.ID == 0x09 && (row.special == core.CalendarFolder || meetingValues != nil) {
 		request.tags = allMessagePropertyTags(row, request, &store.named)
@@ -613,13 +657,32 @@ func getOpenedMessageProperties(ctx context.Context, session core.Session, objec
 	}
 	writable := draft != nil && !draft.readOnly || object.message.mailDraft != nil && !object.message.mailDraft.readOnly ||
 		object.message.contactDraft != nil && !object.message.contactDraft.readOnly ||
-		object.message.appointmentDraft != nil && !object.message.appointmentDraft.readOnly
+		object.message.appointmentDraft != nil && !object.message.appointmentDraft.readOnly || object.message.meetingProcessEdit
+	// A backend can count the inline iMIP body as an attachment. Use the
+	// same MIME projection as the opened message's attachment table.
+	checkMeetingAttachments := meetingValues != nil && object.message.contentVersioned && !embedded &&
+		row.object.Properties[core.HasAttachments] == core.Bool(true) && op.ID != 0x09 &&
+		slices.ContainsFunc(request.tags, messageAttachmentFlagsTag)
 	var contentError uint32
-	if loadContents && !embedded {
+	if checkMeetingAttachments && !loadContents {
+		// A smaller workspace is already held. This second reservation must
+		// fail immediately if full to avoid a cycle between peak workspaces.
+		extra, err := store.reserveContentsMemory(2*maxMailProjectionBytes - workspace)
+		if err != nil {
+			contentError = attachmentError(err)
+		} else {
+			defer extra.release()
+		}
+	}
+	if (loadContents || checkMeetingAttachments) && !embedded && contentError == 0 {
 		contents, err = store.readOpenedMailProjection(ctx, session, object.fid, *object.message)
 		if err != nil {
 			contentError = attachmentError(err)
 		}
+	}
+	if checkMeetingAttachments && contentError == 0 && len(contents.attachments) == 0 {
+		row.object.Properties = maps.Clone(row.object.Properties)
+		row.object.Properties[core.HasAttachments] = core.Bool(false)
 	}
 	var hasDeferred folderPropertyValue
 	if !embedded && !isDeferredAction(row) && !row.associated && row.special == 0 && slices.ContainsFunc(request.tags, func(tag uint32) bool { return tag>>16 == hasDAMs>>16 }) {
@@ -630,6 +693,8 @@ func getOpenedMessageProperties(ctx context.Context, session core.Session, objec
 	for i, tag := range request.tags {
 		var value folderPropertyValue
 		switch {
+		case checkMeetingAttachments && contentError != 0 && messageAttachmentFlagsTag(tag):
+			value = folderPropertyValue{kind: 0x000a, code: contentError}
 		case loadContents && messageContentPropertyTag(tag):
 			if contentError != 0 {
 				value = folderPropertyValue{kind: 0x000a, code: contentError}
@@ -676,6 +741,29 @@ func getOpenedMessageProperties(ctx context.Context, session core.Session, objec
 			request.variableBudget -= max(0, len(value.data)-4) // Four bytes reserved for a property error.
 		}
 		values[i] = value
+		if diagnostic.unknown.enabled && diagnostic.senderRead == "" && tag == senderNameTags[2] {
+			class := "mail"
+			switch {
+			case row.special == core.CalendarFolder:
+				class = "calendar"
+			case meetingValues != nil:
+				class = "meeting_message"
+			case row.associated || row.special != 0 || row.privateConfig:
+				class = "other"
+			}
+			result := "other_error"
+			switch value.code {
+			case 0:
+				result = "present"
+			case PropertyNotFound:
+				result = "absent"
+			case 0x8007000e:
+				result = "budget"
+			case NotSupported:
+				result = "unsupported"
+			}
+			diagnostic.senderRead = class + ":" + result
+		}
 		if value.code != 0 {
 			diagnostic.Errors++
 		} else {
@@ -704,6 +792,9 @@ func allMessagePropertyTags(row messageRow, request specificProperties, names *n
 		tags = append(tags, contactPropertyTags(row.object.Properties, names)...)
 	case row.special != 0:
 		if row.special == core.CalendarFolder {
+			if row.object.ID != "" {
+				tags = append(tags, 0x0e170003)
+			}
 			for _, tag := range appointmentFixedProperties {
 				if row.object.Properties[core.Key{ID: tag >> 16}] != nil {
 					tags = append(tags, tag)
@@ -807,12 +898,17 @@ func openedMessageProperty(row messageRow, binding storeBinding, tag uint32, uni
 			if binding.store.isQueuedSubmission(row.mid) {
 				flags |= 4
 			}
-		} else if row.read {
-			flags = 1
+		} else {
+			if row.read {
+				flags = 1
+			}
+			if row.special == core.CalendarFolder && row.object.Properties[core.HasAttachments] == core.Bool(true) {
+				flags |= 0x10 // mfHasAttach also covers hidden recurrence exceptions.
+			}
 		}
 		value = folderPropertyValue{kind: 3, data: append32(nil, flags)}
-	case 0x0e17: // MessageStatus for active native mail has no remote or conflict flags.
-		if row.associated || row.special != 0 || row.object.ID == "" {
+	case 0x0e17: // Active native mail and appointments have no remote or conflict flags.
+		if row.associated || row.special != 0 && row.special != core.CalendarFolder || row.object.ID == "" {
 			return missing
 		}
 		value = folderPropertyValue{kind: 3, data: append32(nil, 0)}
@@ -830,7 +926,8 @@ func openedMessageProperty(row messageRow, binding storeBinding, tag uint32, uni
 		}
 		return tableCell(values, tag, nil, cp)
 	case 0x0e1b, 0x0e69:
-		if row.associated || row.special != 0 {
+		calendarAttachments := id == 0x0e1b && row.special == core.CalendarFolder
+		if row.associated || row.special != 0 && !calendarAttachments {
 			return missing
 		}
 		key := core.HasAttachments

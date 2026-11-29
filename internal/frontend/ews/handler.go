@@ -272,6 +272,23 @@ func (h *Handler) folder(scope core.Scope, o core.Object) node {
 	return el(types, kind, "", children...)
 }
 
+func (h *Handler) shapedFolder(scope core.Scope, folder core.Object, shape responseShape) node {
+	object := h.folder(scope, folder)
+	if value, known := folder.Properties[core.FolderEffectiveRights].(core.Integer); known && shape.extra["EffectiveRights"] {
+		rights := core.AccessRights(value)
+		fields := []node{
+			el(types, "CreateAssociated", "false"),
+			el(types, "CreateContents", strconv.FormatBool(rights&core.AccessCreateItems != 0)),
+			el(types, "CreateHierarchy", strconv.FormatBool(rights&core.AccessCreateSubfolders != 0)),
+			el(types, "Delete", strconv.FormatBool(rights&core.AccessDeleteAny != 0)),
+			el(types, "Modify", strconv.FormatBool(rights&core.AccessEditAny != 0)),
+			el(types, "Read", strconv.FormatBool(rights&core.AccessReadItems != 0)),
+		}
+		object.Children = append(object.Children, el(types, "EffectiveRights", "", fields...))
+	}
+	return shape.apply(object)
+}
+
 func (h *Handler) folderID(ctx context.Context, s core.Session, ref node) (core.ID, error) {
 	if ref.XMLName.Space != types {
 		return "", core.ErrInvalid
@@ -286,6 +303,16 @@ func (h *Handler) folderID(ctx context.Context, s core.Session, ref node) (core.
 		}
 		if name == "msgfolderroot" {
 			return s.Mailbox().Root(), nil
+		}
+		if _, ok := s.Mailbox().(core.GroupwareSync); ok {
+			switch name {
+			case "calendar":
+				folder, err := h.calendarFolder(ctx, s, ref)
+				return folder.ID, err
+			case "contacts":
+				folder, _, err := h.contactFolder(ctx, s, ref)
+				return folder.ID, err
+			}
 		}
 		if name == "" {
 			return "", core.ErrInvalid
@@ -327,7 +354,7 @@ func (h *Handler) getFolders(r *http.Request, op node, s core.Session, shape res
 		if err != nil {
 			out = append(out, syncError("GetFolder", err)...)
 		} else {
-			out = append(out, success("GetFolder", el(messages, "Folders", "", shape.apply(h.folder(s.Identity().Scope, found)))))
+			out = append(out, success("GetFolder", el(messages, "Folders", "", h.shapedFolder(s.Identity().Scope, found, shape))))
 		}
 	}
 	return out

@@ -87,6 +87,8 @@ func qualifyNativeAppointmentContents(t *testing.T, ctx context.Context, native 
 	for i, id := range ids {
 		tags = append(tags, uint32(id)<<16|uint32(fields[i].property.kind))
 	}
+	searchKeyIndex := len(tags)
+	tags = append(tags, appointmentSearchKeyTag)
 
 	readTable := func() map[string][]any {
 		t.Helper()
@@ -96,6 +98,7 @@ func qualifyNativeAppointmentContents(t *testing.T, ctx context.Context, native 
 		}
 		count := binary.LittleEndian.Uint32(wire[6:])
 		success(tableColumnsWire(2, tags...))
+		success(tableSortWire(2, 0, 0, 0, tableSortKey{appointmentSearchKeyTag, 0}))
 		out := map[string][]any{}
 		for remaining := count; remaining > 0; {
 			rows := decodeTableRows(t, success(tableQueryWire(2, 0, 1, uint16(min(remaining, 20)))), tags)
@@ -146,6 +149,10 @@ func qualifyNativeAppointmentContents(t *testing.T, ctx context.Context, native 
 	master := fixtures[2]
 	masterRow := rows[master.Subject]
 	scheduledMID := masterRow[0].(uint64)
+	searchKey, ok := masterRow[searchKeyIndex].([]byte)
+	if !ok || len(searchKey) != 32 {
+		t.Fatal("native appointment search key missing from the Calendar table")
+	}
 	global, ok := masterRow[14].([]byte)
 	if !ok || len(global) != 52+len(master.UID) || master.UID == "" ||
 		!bytes.Equal(global[:16], []byte{4, 0, 0, 0, 0x82, 0, 0xe0, 0, 0x74, 0xc5, 0xb7, 0x10, 0x1a, 0x82, 0xe0, 8}) ||
@@ -215,9 +222,10 @@ func qualifyNativeAppointmentContents(t *testing.T, ctx context.Context, native 
 	}
 	skippedRow := readTable()[master.Subject]
 	checkCalendarWeeklyRecurrence(t, skippedRow[12], start, true)
-	if skippedRow[0] != scheduledMID {
-		t.Fatal("canceling an occurrence changed the master MID")
+	if skippedRow[0] != scheduledMID || !reflect.DeepEqual(skippedRow[searchKeyIndex], searchKey) {
+		t.Fatal("canceling an occurrence changed the master identity")
 	}
+	checks["calendarSearchKeySortAndStableIdentity"] = true
 	success(openMessageOperation(4, 1, 3, fid, scheduledMID, 0x0fff, 0))
 	checkAppointmentTags(true)
 	recur := success(folderPropertiesOperation(4, 3, 1, tags[12]))

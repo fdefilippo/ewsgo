@@ -13,6 +13,9 @@ import (
 // draft properties. Its value is a randomly generated lowercase hex string.
 const DraftReferenceHeader = "X-Ewsgo-Draft-Reference"
 
+// DraftVersionHeader correlates one native replacement of the draft MIME.
+const DraftVersionHeader = "X-Ewsgo-Draft-Version"
+
 func ValidDraftReference(value string) bool {
 	if len(value) != 32 {
 		return false
@@ -33,6 +36,14 @@ type MailDraftReferenceFinder interface {
 // An acknowledged ID can be returned with ErrOutcomeUnknown if readback fails.
 type MailDraftWriter interface {
 	SaveMailDraft(ctx context.Context, id ID, expected Revision, mime []byte) (Object, error)
+}
+
+// MailDraftReplacer versions MIME in a backend with immutable message content.
+// Replace starts a single native write under the supplied reference. Recover
+// can finish an interrupted replacement but must never import another draft.
+type MailDraftReplacer interface {
+	ReplaceMailDraft(ctx context.Context, folder, source ID, expected Revision, reference string, raw []byte) (Object, error)
+	RecoverMailDraftReplacement(ctx context.Context, folder, source ID, expected Revision, reference string, digest [32]byte) (Object, error)
 }
 
 // MailMessageAppender adds ordinary mail to a native folder without sending

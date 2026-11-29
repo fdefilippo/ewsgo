@@ -22,6 +22,17 @@ type appointmentDraft struct {
 	lease               *contentsLease
 	readOnly, uncertain bool
 	refreshPending      bool
+	reply               *appointmentReplyEdit
+}
+
+type appointmentReplyEdit struct {
+	choice core.MeetingReplyChoice
+	at     time.Time
+	busy   *core.Integer
+}
+
+func (r *appointmentReplyEdit) dirty() bool {
+	return r != nil && (r.choice != 0 || !r.at.IsZero() || r.busy != nil)
 }
 
 func (s *ramStore) isAppointmentMID(mid uint64) bool {
@@ -65,8 +76,9 @@ func (s *ramStore) readEditableAppointment(ctx context.Context, session core.Ses
 	box := session.Mailbox()
 	reader, readable := box.(core.AppointmentContentsReader)
 	_, writable := box.(core.AppointmentDetailsWriter)
+	_, canReply := box.(core.LocalMeetingReplyWriter)
 	native, valid := strings.CutPrefix(string(row.object.ID), "a:")
-	if !readable || !writable || !valid {
+	if !readable || (!writable && !canReply) || !valid {
 		return nil, core.ErrUnsupported
 	}
 	id := core.ID(core.AppointmentIDPrefix + native)
@@ -78,7 +90,10 @@ func (s *ramStore) readEditableAppointment(ctx context.Context, session core.Ses
 		base.Identity.Kind != core.AppointmentItem || base.Identity.Revision != row.object.Revision {
 		return nil, core.ErrConflict
 	}
-	if !editablePersonalAppointment(base) {
+	draft := &appointmentDraft{base: base}
+	if canReply && editableAttendeeReply(base) {
+		draft.reply = new(appointmentReplyEdit)
+	} else if !writable || !editablePersonalAppointment(base) {
 		return nil, core.ErrUnsupported
 	}
 	if len(base.UID)+len(base.Subject)+len(base.Location)+len(base.Body) > maxContactEditBytes {
@@ -88,7 +103,14 @@ func (s *ramStore) readEditableAppointment(ctx context.Context, session core.Ses
 	if err != nil {
 		return nil, err
 	}
-	return &appointmentDraft{base: base, lease: lease}, nil
+	draft.lease = lease
+	return draft, nil
+}
+
+func editableAttendeeReply(item core.Appointment) bool {
+	return item.Participation == core.AppointmentReceived && item.Meeting != nil &&
+		item.Meeting.CanSaveOwnerReply && !item.Meeting.OwnerOrganizer && item.Meeting.RequestResponse && !item.Cancelled && !item.AllDay &&
+		item.Type == core.AppointmentSingle && item.Recurrence == nil
 }
 
 func editablePersonalAppointment(item core.Appointment) bool {
@@ -193,6 +215,9 @@ func (d *appointmentDraft) setProperty(names *namedPropertyRegistry, value faiWi
 	if err != nil {
 		return NotSupported
 	}
+	if d.reply != nil {
+		return d.reply.set(property, value.value)
+	}
 	switch property {
 	case appointmentRecurrenceProperty:
 		raw, ok := value.value.(core.Binary)
@@ -239,6 +264,55 @@ func (d *appointmentDraft) setProperty(names *namedPropertyRegistry, value faiWi
 	return 0
 }
 
+func (r *appointmentReplyEdit) set(property contentsProperty, value core.Value) uint32 {
+	switch property {
+	case calendarSearchNamed(appointmentResponse, 0x0003).property:
+		switch value {
+		case core.Integer(2):
+			r.choice = core.MeetingTentative
+		case core.Integer(3):
+			r.choice = core.MeetingAccept
+		case core.Integer(4):
+			r.choice = core.MeetingDecline
+		default:
+			return 0x80070057
+		}
+	case calendarSearchNamed(appointmentReplyTime, 0x0040).property:
+		stamp, ok := value.(core.Timestamp)
+		at := time.Time(stamp).UTC()
+		if !ok || at.Year() < 1601 || at.Year() > 9999 {
+			return 0x80070057
+		}
+		r.at = at
+	case calendarSearchNamed(appointmentBusy, 0x0003).property:
+		busy, ok := value.(core.Integer)
+		if !ok || busy < 0 || busy > core.Integer(core.AvailabilityOutOfOffice) {
+			return 0x80070057
+		}
+		r.busy = &busy
+	default:
+		return NotSupported
+	}
+	return 0
+}
+
+func (d *appointmentDraft) replyAvailability(choice core.MeetingReplyChoice) core.Value {
+	intended := d.base.Identity.Properties[core.CalendarIntendedAvailability]
+	switch choice {
+	case core.MeetingAccept:
+		return intended
+	case core.MeetingDecline:
+		return core.Integer(core.AvailabilityFree)
+	case core.MeetingTentative:
+		if intended == core.Integer(core.AvailabilityFree) {
+			return intended
+		}
+		return core.Integer(core.AvailabilityTentative)
+	default:
+		return d.base.Identity.Properties[core.CalendarAvailability]
+	}
+}
+
 func (d *appointmentDraft) amended() core.Appointment {
 	item := d.base
 	if d.patch.Subject != nil {
@@ -257,7 +331,7 @@ func (d *appointmentDraft) amended() core.Appointment {
 }
 
 func (d *appointmentDraft) preview(row messageRow) (messageRow, error) {
-	if d.patch == (core.AppointmentDetailsPatch{}) && d.recurrence == nil {
+	if d.patch == (core.AppointmentDetailsPatch{}) && d.recurrence == nil && !d.reply.dirty() {
 		return row, nil
 	}
 	if d.uncertain || row.object.Revision != d.base.Identity.Revision {
@@ -268,6 +342,18 @@ func (d *appointmentDraft) preview(row messageRow) (messageRow, error) {
 		return messageRow{}, err
 	}
 	object, err := calendarAppointmentMessage(item, d.base.Identity.Parent)
+	if err == nil && d.reply.dirty() {
+		if d.reply.choice != 0 {
+			responses := [...]core.Integer{0, 3, 2, 4}
+			object.Properties[appointmentResponse] = responses[d.reply.choice]
+			if busy := d.replyAvailability(d.reply.choice); busy != nil {
+				object.Properties[appointmentBusy] = busy
+			}
+		}
+		if !d.reply.at.IsZero() {
+			object.Properties[appointmentReplyTime] = core.Timestamp(d.reply.at)
+		}
+	}
 	row.object = object
 	return row, err
 }
@@ -307,6 +393,25 @@ func (d *appointmentDraft) save(ctx context.Context, session core.Session, objec
 		d.base, d.patch, d.recurrence = after, core.AppointmentDetailsPatch{}, nil
 		d.refreshPending = true
 	}
+	if d.reply.dirty() {
+		if d.readOnly {
+			return core.ErrAccessDenied
+		}
+		choice := d.reply.choice
+		if choice == 0 {
+			choice = d.base.Meeting.OwnerReply
+		}
+		if choice == 0 || d.reply.busy != nil && d.replyAvailability(choice) != *d.reply.busy {
+			return core.ErrInvalid
+		}
+		writer := session.Mailbox().(core.LocalMeetingReplyWriter)
+		stored, err := writer.SaveLocalMeetingReply(ctx, d.base.Identity, choice, d.reply.at)
+		if err != nil {
+			d.uncertain = errors.Is(err, core.ErrOutcomeUnknown)
+			return err
+		}
+		d.base, *d.reply, d.refreshPending = stored, appointmentReplyEdit{}, true
+	}
 	d.readOnly = d.readOnly || mode == 1
 	if d.refreshPending {
 		view, err := object.binding.store.observeCalendarSearchItems(ctx, session, object.fid, core.CalendarFolder)
@@ -316,7 +421,7 @@ func (d *appointmentDraft) save(ctx context.Context, session core.Session, objec
 		for _, row := range view.messages {
 			native, _ := strings.CutPrefix(string(d.base.Identity.ID), core.AppointmentIDPrefix)
 			if (object.message.mid == 0 || row.mid == object.message.mid) &&
-				row.object.ID == core.ID("a:"+native) && row.object.Revision >= d.base.Identity.Revision {
+				row.object.ID == core.ID("a:"+native) && row.object.Revision == d.base.Identity.Revision {
 				object.message.mid = row.mid
 				d.refreshPending = false
 				return nil
@@ -382,7 +487,7 @@ func (d *appointmentDraft) write(ctx context.Context, box core.Mailbox, expected
 	after, err := reader.GetCalendarAppointment(ctx, d.base.Identity.Parent, d.base.Identity.ID)
 	if err != nil || after.Identity.ID != d.base.Identity.ID || after.Identity.Parent != d.base.Identity.Parent ||
 		after.Identity.Kind != d.base.Identity.Kind || after.Identity.Revision != saved.Identity.Revision ||
-		after.Identity.Revision < d.base.Identity.Revision || !editablePersonalAppointment(after) ||
+		after.Identity.Revision == 0 || !editablePersonalAppointment(after) ||
 		after.UID != d.base.UID || after.AllDay != d.base.AllDay || after.Subject != expected.Subject ||
 		after.Location != expected.Location || after.Body != expected.Body ||
 		!after.Start.Equal(expected.Start) || !after.End.Equal(expected.End) {

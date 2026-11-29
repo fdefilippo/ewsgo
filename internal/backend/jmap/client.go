@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"ewsgo/internal/backend/dav"
 	"ewsgo/internal/core"
 )
 
@@ -45,8 +47,37 @@ func hasCapability(capabilities map[string]json.RawMessage, name string) bool {
 }
 
 type Client struct {
-	endpoint *url.URL
-	http     *http.Client
+	endpoint       *url.URL
+	http           *http.Client
+	cardDAV        *dav.Client
+	calDAV         *dav.Client
+	groupwareStore core.GroupwareProjectionStore
+	instance       string
+}
+
+type DAVConfig struct {
+	CalendarURL, AddressBookURL string
+}
+
+func NewWithDAV(sessionURL string, services DAVConfig, transport http.RoundTripper, store core.GroupwareProjectionStore) (*Client, error) {
+	client, err := New(sessionURL, transport)
+	if err != nil {
+		return nil, fmt.Errorf("jmap-session-url must be an HTTPS Session URL: %w", err)
+	}
+	if services.AddressBookURL != "" {
+		client.cardDAV, err = dav.New(dav.AddressBook, services.AddressBookURL, sessionURL, transport)
+		if err != nil {
+			return nil, fmt.Errorf("carddav-url must be an HTTPS URL on the JMAP origin: %w", err)
+		}
+	}
+	if services.CalendarURL != "" {
+		client.calDAV, err = dav.New(dav.Calendar, services.CalendarURL, sessionURL, transport)
+		if err != nil {
+			return nil, fmt.Errorf("caldav-url must be an HTTPS URL on the JMAP origin: %w", err)
+		}
+	}
+	client.groupwareStore, client.instance = store, sessionURL
+	return client, nil
 }
 
 // New connects to an HTTPS JMAP Session URL. HTTP testing and private PKIs
@@ -119,6 +150,8 @@ type session struct {
 	getLimit     int
 	upload       *url.URL
 	maxUpload    int64
+	contacts     *davCollections[dav.Contacts]
+	events       *davCollections[dav.Events]
 }
 
 func (c *Client) Authenticate(ctx context.Context, username, password string) (core.Session, error) {
@@ -166,17 +199,36 @@ func (c *Client) Authenticate(ctx context.Context, username, password string) (c
 		}
 		s.maxUpload = limits.MaxSizeUpload
 	}
+	if c.cardDAV != nil && c.groupwareStore != nil {
+		s.contacts = &davCollections[dav.Contacts]{driver: c.cardDAV.Session(username, password), kind: core.ContactsFolder}
+	}
+	if c.calDAV != nil && c.groupwareStore != nil {
+		s.events = &davCollections[dav.Events]{driver: c.calDAV.Session(username, password), kind: core.CalendarFolder}
+	}
 	return s, nil
 }
 
 func (s *session) Identity() core.Identity { return s.identity }
 func (s *session) Mailbox() core.Mailbox {
+	if s.contacts != nil || s.events != nil {
+		box := &groupwareMailbox{s}
+		if s.upload != nil {
+			return &groupwareSubmissionMailbox{groupwareMailbox: box}
+		}
+		return box
+	}
 	if s.upload != nil {
 		return &submissionMailbox{s}
 	}
 	return s
 }
 func (s *session) Close(context.Context) error {
+	if s.contacts != nil {
+		s.contacts.driver.Close()
+	}
+	if s.events != nil {
+		s.events.driver.Close()
+	}
 	s.auth = credentials{}
 	return nil
 }
@@ -308,6 +360,8 @@ func (i invocation) decode(method string, result any) error {
 			return core.ErrAccessDenied
 		case "cannotCalculateChanges":
 			return core.ErrResync
+		case "stateMismatch":
+			return core.ErrConflict
 		case "requestTooLarge", "tooManyObjects":
 			return core.ErrLimit
 		default:

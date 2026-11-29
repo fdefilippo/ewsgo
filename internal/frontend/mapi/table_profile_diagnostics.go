@@ -3,14 +3,20 @@
 
 package mapi
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"ewsgo/internal/core"
+)
 
 // Public protocol metadata only. A parser rejection retains at most the one
 // failing column tag, never columns/criteria/values or any buffer fragment.
 type tableProfileRejection struct {
-	reason uint8
-	flags  byte
-	tag    uint32
+	reason          uint8
+	flags           byte
+	tag             uint32
+	restriction     contentsRestrictionRejection
+	restrictionType contentsRestrictionTypeRejection
 }
 
 func (tableProfileRejection) String() string   { return "tableProfileRejection{redacted}" }
@@ -35,6 +41,8 @@ var tableProfileLabels = [...]string{
 	"get_contents_table:input_type", "get_contents_table:budget", "get_contents_table:metadata_only",
 	"get_contents_table:recoverable_capture", "get_contents_table:associated_capture",
 	"get_contents_table:search_capture", "get_contents_table:normal_capture",
+	"sort_table:associated:registered_named_key", "sort_table:associated:unregistered_named_key",
+	"calendar:registered_named_key", "calendar:unregistered_named_key",
 }
 
 const (
@@ -45,6 +53,10 @@ const (
 	contentsTableAssociated
 	contentsTableSearch
 	contentsTableNormal
+	associatedSortRegisteredName
+	associatedSortUnregisteredName
+	calendarRegisteredName
+	calendarUnregisteredName
 )
 
 // TableProfiles uses a closed vocabulary; technical tags share the existing
@@ -56,6 +68,15 @@ func (d ExecutionDiagnostic) TableProfiles() []string {
 			out = append(out, label)
 		}
 	}
+	if d.tableColumnType != "" {
+		out = append(out, "set_columns:type:"+d.tableColumnType)
+	}
+	if d.tableRestrictionRejection != 0 {
+		out = append(out, "table:"+d.tableRestrictionRejection.label())
+		if d.tableRestrictionType.operator != "" {
+			out = append(out, "table:"+d.tableRestrictionType.operator+":"+d.tableRestrictionType.propertyType)
+		}
+	}
 	if len(out) == 0 {
 		return []string{"none"}
 	}
@@ -63,12 +84,18 @@ func (d ExecutionDiagnostic) TableProfiles() []string {
 }
 
 func (c *storeResults) recordTableRejection(d tableProfileRejection) {
-	if !c.tableProfileEnabled || d.reason < tableColumnCount || d.reason > tableQueryCount {
+	if !c.tableProfileEnabled {
+		return
+	}
+	c.execution.tableRestrictionRejection = d.restriction
+	c.execution.tableRestrictionType = d.restrictionType
+	if d.reason < tableColumnCount || d.reason > tableQueryCount {
 		return
 	}
 	c.execution.tableProfiles |= 1 << (d.reason - 1)
 	if d.reason == tableColumnType {
 		c.recordTableTag(d.tag)
+		c.execution.tableColumnType = restrictionPropertyType(uint16(d.tag))
 	}
 	if d.reason == tableQueryFlags || d.reason == tableQueryCount {
 		if d.flags&1 != 0 {
@@ -111,13 +138,33 @@ func (c *storeResults) recordTableBinding(objects *mailboxObjects, op Operation,
 		return
 	}
 	table := object.table
+	recordCalendarKey := func(tag uint32) {
+		id := tag >> 16
+		if table.special != core.CalendarFolder || id < 0x8001 || id >= 0xffff {
+			return
+		}
+		if _, err := resolveContentsIdentity(tag, &object.binding.store.named); err != nil {
+			c.execution.tableProfiles |= calendarUnregisteredName
+		} else {
+			c.execution.tableProfiles |= calendarRegisteredName
+		}
+	}
 	family := 0
 	if table.associated {
 		family = 1
 	}
 	if op.ID == 0x13 {
 		c.execution.tableProfiles |= 1 << (18 + family)
-		c.recordTableTag(op.Table.rejection.tag)
+		tag := op.Table.rejection.tag
+		c.recordTableTag(tag)
+		recordCalendarKey(tag)
+		if id := tag >> 16; table.associated && id >= 0x8001 && id < 0xffff {
+			if _, err := resolveContentsIdentity(tag, &object.binding.store.named); err != nil {
+				c.execution.tableProfiles |= associatedSortUnregisteredName
+			} else {
+				c.execution.tableProfiles |= associatedSortRegisteredName
+			}
+		}
 		return
 	}
 	if table.hierarchy {
@@ -135,10 +182,11 @@ func (c *storeResults) recordTableBinding(objects *mailboxObjects, op Operation,
 		}
 		nodes++
 		if n.op == 3 || n.op == 4 || n.op == 6 || n.op == 8 {
-			_, err := resolveContentsProperty(n.tag, &object.binding.store.named, func(p contentsProperty) bool { return tableRestrictionSchema(table, p) })
+			_, err := resolveTableRestrictionProperty(table, &object.binding.store.named, n.tag)
 			if err != nil {
 				failed = true
 				c.recordTableTag(n.tag)
+				recordCalendarKey(n.tag)
 			}
 		}
 		for _, child := range n.children {

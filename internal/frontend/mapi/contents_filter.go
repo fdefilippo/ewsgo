@@ -57,6 +57,10 @@ func parseContentsRestriction(raw []byte) (*contentsRestriction, error) {
 }
 
 func parseContentsRestrictionText(raw []byte, text *searchRestrictionText) (*contentsRestriction, error) {
+	return parseRestriction(raw, text, false)
+}
+
+func parseRestriction(raw []byte, text *searchRestrictionText, multivaluedExist bool) (*contentsRestriction, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -65,7 +69,7 @@ func parseContentsRestrictionText(raw []byte, text *searchRestrictionText) (*con
 	}
 	r := reader{data: raw}
 	nodes := 0
-	root, err := readContentsRestriction(&r, 1, &nodes, text)
+	root, err := readContentsRestriction(&r, 1, &nodes, text, multivaluedExist)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +79,7 @@ func parseContentsRestrictionText(raw []byte, text *searchRestrictionText) (*con
 	return root, nil
 }
 
-func readContentsRestriction(r *reader, depth int, nodes *int, text *searchRestrictionText) (*contentsRestriction, error) {
+func readContentsRestriction(r *reader, depth int, nodes *int, text *searchRestrictionText, multivaluedExist bool) (*contentsRestriction, error) {
 	if depth > maxContentsRestrictionDepth || *nodes >= maxContentsRestrictionNodes {
 		return nil, restrictionBudget
 	}
@@ -96,14 +100,14 @@ func readContentsRestriction(r *reader, depth int, nodes *int, text *searchRestr
 			return nil, restrictionBudget
 		}
 		for i := 0; i < count; i++ {
-			child, err := readContentsRestriction(r, depth+1, nodes, text)
+			child, err := readContentsRestriction(r, depth+1, nodes, text, multivaluedExist)
 			if err != nil {
 				return nil, err
 			}
 			n.children = append(n.children, child)
 		}
 	case 2:
-		child, err := readContentsRestriction(r, depth+1, nodes, text)
+		child, err := readContentsRestriction(r, depth+1, nodes, text, multivaluedExist)
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +190,7 @@ func readContentsRestriction(r *reader, depth int, nodes *int, text *searchRestr
 		if r.err != nil {
 			return nil, ErrMalformed
 		}
-		if kind := uint16(n.tag); !contentsScalarType(kind) && kind != 0xfb {
+		if kind := uint16(n.tag); !contentsScalarType(kind) && kind != 0xfb && !(multivaluedExist && contentsMultiValueType(kind)) {
 			return nil, rejectedRestrictionType(n.op, kind)
 		}
 		if uint16(n.tag) == 0x1f {
@@ -201,6 +205,15 @@ func readContentsRestriction(r *reader, depth int, nodes *int, text *searchRestr
 func contentsScalarType(kind uint16) bool {
 	switch kind {
 	case 2, 3, 0x14, 0xb, 0x1f, 0x40, 0x102:
+		return true
+	}
+	return false
+}
+
+func contentsMultiValueType(kind uint16) bool {
+	switch kind {
+	case 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1014,
+		0x101e, 0x101f, 0x1040, 0x1048, 0x1102:
 		return true
 	}
 	return false
@@ -497,6 +510,8 @@ func contentsValueType(kind uint16, v core.Value) bool {
 		return kind == 0x102
 	case core.Int32s:
 		return kind == 0x1003
+	case core.Strings:
+		return kind == 0x101f
 	case core.Timestamp:
 		return kind == 0x40 && time.Time(value).Year() >= 1601 && time.Time(value).Year() <= 9999
 	}

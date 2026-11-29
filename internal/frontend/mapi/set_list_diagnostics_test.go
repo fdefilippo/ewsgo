@@ -5,6 +5,7 @@ package mapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net/http/httptest"
@@ -102,6 +103,36 @@ func TestSetListScalarTraversalPrivacyAndBoundaries(t *testing.T) {
 	binary.LittleEndian.PutUint16(op[5:], 1)
 	if a, _, _, _, _ := InspectSetList(setPropertyWire(t, op)).Fields(); a != "limit" {
 		t.Fatal("byte limit")
+	}
+}
+
+func TestSetListMeetingDiagnosticUsesOnlyAllowlistedLabels(t *testing.T) {
+	store := &ramStore{}
+	names := []propertyName{
+		calendarSearchNamed(appointmentResponse, 0x0003).property.name,
+		{Set: psInternetHeaders, Kind: 1, Name: "X-Private-Fixture"},
+	}
+	ids, code := store.named.ids(context.Background(), names, true)
+	if code != 0 || len(ids) != 2 || ids[0] < 0x8001 || ids[1] < 0x8001 {
+		t.Fatal("register fixture names")
+	}
+	op := []byte{ropSetProperties, 4, 1, 18, 0, 2, 0}
+	for _, id := range ids {
+		op = append32(op, uint32(id)<<16|0x0003)
+		op = append32(op, 42)
+	}
+	object := serverObject{binding: storeBinding{store: store}, message: &openedMessage{appointmentRevision: 3}}
+	d := inspectSetListTarget(op, 2, object)
+	target, fields := d.MeetingFields()
+	inspection, tags, _, high, _ := d.Fields()
+	if inspection != "list_only" || target != "calendar" || high != "2" || len(tags) != 0 ||
+		!reflect.DeepEqual(fields, []string{"response_status"}) {
+		t.Fatal("unexpected meeting diagnostic")
+	}
+	for _, diag := range []SetListDiagnostic{inspectSetListOperation(op, 2), inspectSetListTarget(op[:len(op)-1], 2, object)} {
+		if target, fields := diag.MeetingFields(); target != "" || len(fields) != 0 {
+			t.Fatal("unscoped or malformed operation leaked target fields")
+		}
 	}
 }
 

@@ -8,9 +8,18 @@ import (
 	"strings"
 )
 
-// StripDraftReferenceHeader removes the private header and its continuation
+// StripDraftReferenceHeader removes private draft headers and their continuation
 // lines from an already parsed MIME message, preserving all other bytes.
 func StripDraftReferenceHeader(raw []byte) []byte {
+	return stripDraftHeaders(raw, true)
+}
+
+// StripDraftVersionHeader retains the reference used for meeting metadata.
+func StripDraftVersionHeader(raw []byte) []byte {
+	return stripDraftHeaders(raw, false)
+}
+
+func stripDraftHeaders(raw []byte, reference bool) []byte {
 	var filtered []byte
 	removed, skipping := false, false
 	for offset := 0; offset < len(raw); {
@@ -24,7 +33,9 @@ func StripDraftReferenceHeader(raw []byte) []byte {
 		}
 		if line[0] != ' ' && line[0] != '\t' {
 			name, _, _ := bytes.Cut(line, []byte{':'})
-			skipping = strings.EqualFold(strings.TrimSpace(string(name)), DraftReferenceHeader)
+			header := strings.TrimSpace(string(name))
+			skipping = strings.EqualFold(header, DraftVersionHeader) ||
+				reference && strings.EqualFold(header, DraftReferenceHeader)
 		}
 		if skipping && !removed {
 			filtered = append(filtered, raw[:offset]...)

@@ -141,7 +141,21 @@ func (t *SessionTransport) permissionRowsAt(ctx context.Context, session core.Se
 		}
 	}
 	compose := func(r core.AccessRights) (uint32, error) {
-		return permissionRights(composeFolderAccess(access.Composition, r))
+		r = composeFolderAccess(access.Composition, r)
+		if !calendar {
+			return permissionRights(r)
+		}
+		const freeBusy = core.AccessFreeBusySimple | core.AccessFreeBusyDetailed
+		wire, err := permissionRights(r &^ freeBusy)
+		if flags&2 != 0 {
+			if r&core.AccessFreeBusySimple != 0 {
+				wire |= 0x800
+			}
+			if r&core.AccessFreeBusyDetailed != 0 {
+				wire |= 0x1000
+			}
+		}
+		return wire, err
 	}
 	defaultRights, err := compose(authenticated | public)
 	if err != nil {
@@ -215,8 +229,8 @@ func permissionText(s string, limit int) bool {
 	return true
 }
 
-// Administration, private/workflow and free/busy have no qualified exact
-// mapping yet. Reject the whole source instead of overstating a user's rights.
+// Calendar availability is projected separately for IncludeFreeBusy.
+// Reject any other unmapped right instead of overstating the ACL.
 var permissionRightPairs = [...]struct {
 	source core.AccessRights
 	wire   uint32

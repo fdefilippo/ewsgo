@@ -6,6 +6,7 @@ package mapi
 import (
 	"context"
 	"encoding/binary"
+	"maps"
 	"slices"
 
 	"ewsgo/internal/core"
@@ -18,6 +19,7 @@ const folderAccessTag uint32 = 0x0ff40003
 const (
 	folderRightsTag      uint32 = 0x66390003
 	folderFlagsTag       uint32 = 0x66a80003
+	folderModifiedTag    uint32 = 0x30080040
 	ownerFolderRights           = 0x07fb
 	ipmNormalFolderFlags        = 0x01 | 0x04
 )
@@ -87,12 +89,14 @@ func specificPropertiesObjectBound(request specificProperties, ostMaximum int, m
 			size = 4 + 4*2 + folderEntryIDBytes + messageEntryIDBytes
 		case message && id == folderEntryIDTag>>16 && (kind == 0 || kind == 0x102):
 			size = 2 + messageEntryIDBytes
-		case message && id == 0x0ff9 && (kind == 0 || kind == 0x102):
+		case id == recordKeyTag>>16 && (kind == 0 || kind == 0x102):
 			size = 2 + folderEntryIDBytes
-		case message && id == 0x0ffa && (kind == 0 || kind == 0x102):
+		case id == storeRecordKeyTag>>16 && (kind == 0 || kind == 0x102):
 			size = 2 + 16
 		case (id == folderEntryIDTag>>16 || id == parentFolderEntryIDTag>>16) && (kind == 0 || kind == 0x102):
 			size = 2 + folderEntryIDBytes
+		case !message && (tag == folderModifiedTag || tag == folderModifiedTag&0xffff0000):
+			size = 8
 		case ostMaximum >= 0 && id == 0x7c04 && (kind == 0 || kind == 0x0102):
 			size = max(4, 2+ostMaximum)
 		case (id == 0x3001 || id == 0x3004 || id == 0x3613) && (kind == 0 || kind == 0x001e || kind == 0x001f):
@@ -134,7 +138,11 @@ type StorePropertyDiagnostic struct {
 	unknown                                    unknownPropertyTrace
 	Folder, Logon, Message                     bool
 	Requests, Requested, Values, Errors, Other int
+	senderRead                                 string
 }
+
+// SenderRead reports the first sender-address read's object class and result.
+func (d StorePropertyDiagnostic) SenderRead() string { return d.senderRead }
 
 func (StorePropertyDiagnostic) String() string   { return "StorePropertyDiagnostic{redacted}" }
 func (StorePropertyDiagnostic) GoString() string { return "StorePropertyDiagnostic{redacted}" }
@@ -269,6 +277,19 @@ func projectFolderPropertyWithClass(folder storeFolder, tag uint32, unicode bool
 			return fail(PropertyNotFound)
 		}
 		return folderPropertyValue{kind: 0x0014, data: binary.LittleEndian.AppendUint64(nil, fid)}
+	case uint16(folderRightsTag >> 16):
+		if kind != 0 && kind != 3 {
+			return fail(NotSupported)
+		}
+		effective, ok := folder.properties[core.FolderEffectiveRights].(core.Integer)
+		if !ok {
+			return fail(PropertyNotFound)
+		}
+		rights, err := permissionRights(core.AccessRights(effective))
+		if err != nil {
+			return fail(storeError(err))
+		}
+		return folderPropertyValue{kind: 3, data: append32(nil, rights)}
 	case 0x7c04: // PR_OST_OSTID: this laboratory store manages no OST value.
 		if kind == 0 || kind == 0x0102 {
 			return fail(PropertyNotFound)
@@ -328,6 +349,14 @@ func (t *SessionTransport) folderAccessProperty(ctx context.Context, box core.Ma
 	}
 	if t.contactsMetadataSpike && folder.native != "" && class == "IPF.Contact" && canWritePersonalContacts(box) {
 		access |= createNormal
+	}
+	if t.calendarMetadataSpike && folder.native != "" && class == "IPF.Appointment" {
+		rights, _ := folder.properties[core.FolderEffectiveRights].(core.Integer)
+		_, writer := box.(core.AppointmentImportWriter)
+		_, reader := box.(core.AppointmentContentsReader)
+		if writer && reader && core.AccessRights(rights)&core.AccessCreateItems != 0 {
+			access |= createNormal
+		}
 	}
 	if t.contentsDownloadSpike && folder.native != "" && (class == "" || class == "IPF.Note") {
 		_, canPlace := box.(core.MailMessagePlacementWriter)
@@ -414,7 +443,7 @@ func (t *SessionTransport) getStoreProperties(ctx context.Context, session core.
 		if op.ID == ropGetPropertiesAll {
 			request := *op.Properties
 			if !object.isLogon && object.message == nil && object.download == nil {
-				tags = append(tags, folderRightsTag, folderFlagsTag)
+				tags = append(tags, folderFlagsTag)
 			}
 			request.tags = enumeratedPropertyTags(tags, request.wantUnicode)
 			request.variableBudget = op.PropertyListLimit
@@ -458,21 +487,31 @@ func (t *SessionTransport) getStoreProperties(ctx context.Context, session core.
 			break
 		}
 	}
-	shared := folder.properties[core.SharedFolderRights] != nil
-	countRequested := slices.Contains(request.tags, uint32(0x36020003)) || slices.Contains(request.tags, uint32(0x36020000))
-	if t.folderAggregates && (slices.ContainsFunc(request.tags, isFolderAggregateTag) || shared && countRequested) {
-		folder.aggregate, err = object.binding.store.observeFolderAggregates(ctx, session, folder.native)
-		if err != nil {
-			folder.aggregateCode = storeError(err)
-		} else if shared {
-			folder.properties[core.FolderItemCount] = core.Integer(folder.aggregate.count)
-		}
-	}
 	values := make([]folderPropertyValue, len(request.tags))
 	service, _ := serviceFolderForRole(folder.role)
 	class := service.class
 	if class == "" {
 		class = nativeFolderClass(folder.properties, object.binding.store.draftsReference)
+	}
+	shared := folder.properties[core.SharedFolderRights] != nil
+	typed := typedFolderCounts(class)
+	countRequested := slices.Contains(request.tags, uint32(0x36020003)) || slices.Contains(request.tags, uint32(0x36020000))
+	unreadRequested := slices.Contains(request.tags, uint32(0x36030003)) || slices.Contains(request.tags, uint32(0x36030000))
+	deriveCount := shared || typed && folder.properties[core.FolderItemCount] == nil
+	deriveUnread := typed && folder.properties[core.FolderUnreadCount] == nil
+	if t.folderAggregates && (slices.ContainsFunc(request.tags, isFolderAggregateTag) || deriveCount && countRequested || deriveUnread && unreadRequested) {
+		folder.aggregate, err = object.binding.store.observeFolderAggregates(ctx, session, folder.native)
+		if err != nil {
+			folder.aggregateCode = storeError(err)
+		} else if deriveCount || deriveUnread {
+			folder.properties = maps.Clone(folder.properties)
+			if deriveCount {
+				folder.properties[core.FolderItemCount] = core.Integer(folder.aggregate.count)
+			}
+			if deriveUnread {
+				folder.properties[core.FolderUnreadCount] = core.Integer(0)
+			}
+		}
 	}
 	composeFolder := t.canComposeMail(session.Mailbox()) &&
 		(folder.role == Outbox || object.fid == object.binding.fids[Inbox] || folder.properties[core.WellKnown] == core.Text("drafts"))
@@ -515,9 +554,16 @@ func (t *SessionTransport) getStoreProperties(ctx context.Context, session core.
 			}
 		case freeBusyEntryIDsTag, freeBusyEntryIDsTag & 0xffff0000:
 			values[i] = freeBusyEntryIDs(ctx, session, object)
-		case folderEntryIDTag, folderEntryIDTag & 0xffff0000:
+		case folderEntryIDTag, folderEntryIDTag & 0xffff0000, recordKeyTag, recordKeyTag & 0xffff0000:
 			entry := marshalFolderEntryID(object.binding.mailboxGUID, object.binding.store.replica, folder.fid)
 			values[i] = folderPropertyValue{kind: 0x0102, data: append([]byte{folderEntryIDBytes, 0}, entry...)}
+		case storeRecordKeyTag, storeRecordKeyTag & 0xffff0000:
+			values[i] = folderPropertyValue{kind: 0x0102, data: append([]byte{16, 0}, object.binding.mailboxGUID[:]...)}
+		case folderModifiedTag, folderModifiedTag & 0xffff0000:
+			values[i] = folderPropertyValue{kind: 0x000a, code: PropertyNotFound}
+			if observed := object.binding.store.hierarchyModified(folder.fid); !observed.IsZero() {
+				values[i] = folderPropertyValue{kind: 0x0040, data: binary.LittleEndian.AppendUint64(nil, fileTime(observed))}
+			}
 		case parentFolderEntryIDTag, parentFolderEntryIDTag & 0xffff0000:
 			values[i] = folderPropertyValue{kind: 0x000a, code: PropertyNotFound}
 			if folder.parent != 0 {

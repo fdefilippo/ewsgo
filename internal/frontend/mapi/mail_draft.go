@@ -40,6 +40,7 @@ type mailDraft struct {
 	ref                        string
 	meeting                    meetingMailDraft
 	staged                     core.Object
+	replacement                mapireplica.DraftReplacement
 	rows                       map[uint32]core.Recipient
 	attachmentNumbers          []uint32
 	nextAttachment             uint32
@@ -184,6 +185,10 @@ func (d *mailDraft) close() {
 }
 
 func (d *mailDraft) authorize(ctx context.Context, session core.Session) error {
+	return d.authorizeDraftPlacement(ctx, session, d.staged.ID)
+}
+
+func (d *mailDraft) authorizeDraftPlacement(ctx context.Context, session core.Session, id core.ID) error {
 	d.store.mu.Lock()
 	entry := d.store.spoolerQueue[d.mid]
 	d.store.mu.Unlock()
@@ -205,7 +210,7 @@ func (d *mailDraft) authorize(ctx context.Context, session core.Session) error {
 		if current.ID != d.folder || current.Kind != core.Folder || current.Parent == "" || current.Properties[core.WellKnown] != core.Text("drafts") {
 			return core.ErrConflict
 		}
-		if d.staged.ID != "" && !d.submitted && d.store.outboxNativeFolder(d.staged.ID) != d.folder {
+		if id != "" && !d.submitted && d.store.outboxNativeFolder(id) != d.folder {
 			return core.ErrNotFound
 		}
 		return nil
@@ -440,7 +445,11 @@ func (d *mailDraft) save(ctx context.Context, session core.Session, flags byte) 
 	if !valid {
 		return 0, core.ErrInvalid
 	}
-	if err := d.authorize(ctx, session); err != nil {
+	store := d.store
+	store.contentsMu.Lock()
+	defer store.contentsMu.Unlock()
+	id := d.replacementTarget()
+	if err := d.authorizeDraftPlacement(ctx, session, id); err != nil {
 		return 0, err
 	}
 	if !d.dirty {
@@ -450,21 +459,19 @@ func (d *mailDraft) save(ctx context.Context, session core.Session, flags byte) 
 	if d.readOnly {
 		return 0, core.ErrAccessDenied
 	}
-	store := d.store
-	store.contentsMu.Lock()
-	defer store.contentsMu.Unlock()
 	if store.isQueuedSubmission(d.mid) {
 		return 0, core.ErrConflict
 	}
-	if d.outbox && d.staged.ID != "" {
-		if err := store.editableOutboxDraft(d.staged.ID, d.folder); err != nil {
+	if d.outbox && id != "" {
+		if err := store.editableOutboxDraft(id, d.folder); err != nil {
 			return 0, err
 		}
 	}
 	var saved core.Object
 	var err error
-	id := d.staged.ID
-	if d.meeting.Class != "" {
+	replacer, replace := session.Mailbox().(core.MailDraftReplacer)
+	replace = replace && id != ""
+	if d.meeting.Class != "" && (!replace || !d.uncertain) {
 		if err := d.persistMeeting(ctx); err != nil {
 			return 0, err
 		}
@@ -481,6 +488,10 @@ func (d *mailDraft) save(ctx context.Context, session core.Session, flags byte) 
 				err = store.bindMailDraft(ctx, d.fid, d.mid, saved.ID, d.ref)
 			}
 		}
+	} else if id != d.staged.ID {
+		saved, err = d.readReconciledDraft(ctx, session.Mailbox(), id)
+	} else if replace {
+		saved, err = d.replaceDraft(ctx, replacer)
 	} else {
 		if d.uncertain {
 			return 0, core.ErrOutcomeUnknown
@@ -499,15 +510,23 @@ func (d *mailDraft) save(ctx context.Context, session core.Session, flags byte) 
 			err = store.resetRejectedDraft(ctx, d.ref, err)
 		}
 		d.uncertain = errors.Is(err, core.ErrOutcomeUnknown)
+		if !d.uncertain {
+			d.replacement = mapireplica.DraftReplacement{}
+		}
 		return 0, err
 	}
 	d.uncertain = false
-	if d.outbox && id != "" {
+	d.replacement = mapireplica.DraftReplacement{}
+	if d.outbox && id != "" && !replace {
 		store.mu.Lock()
 		store.localNotifications.publish(objectNotification{flag: notifyModified | notifyMessage, fid: d.fid, mid: d.mid})
 		store.mu.Unlock()
 	}
 	d.staged.ID, d.staged.Revision = saved.ID, saved.Revision
+	if replace {
+		d.staged.MIME = saved.MIME
+		d.staged.Properties[core.MessageSize] = core.Integer(len(saved.MIME))
+	}
 	for _, key := range []core.Key{core.ContentRevision, core.MetadataRevision, core.LastModifiedAt, core.IsRead} {
 		if value := saved.Properties[key]; value != nil {
 			d.staged.Properties[key] = value

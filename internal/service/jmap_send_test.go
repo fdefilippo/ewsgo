@@ -30,13 +30,17 @@ func TestJMAPSendIntentWithIncompleteAcknowledgment(t *testing.T) {
 	type obj = map[string]any
 	for _, tc := range []struct {
 		name, ack string
+		draft     bool
 		want      error
 	}{
 		{name: "accepted", ack: "both"},
 		{name: "lost response", ack: "loss", want: core.ErrOutcomeUnknown},
 		{name: "Sent update failed", ack: "missing-copy", want: core.ErrOutcomeUnknown},
+		{name: "saved draft stays in Drafts", ack: "both", draft: true},
+		{name: "import returned original draft", ack: "original", draft: true, want: core.ErrOutcomeUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			saved := core.DraftReferenceHeader + ": 0102030405060708090a0b0c0d0e0f10\r\n" + input
 			var uploads, imports, submissions atomic.Int32
 			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				login, password, ok := r.BasicAuth()
@@ -62,6 +66,9 @@ func TestJMAPSendIntentWithIncompleteAcknowledgment(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusCreated)
 					_ = json.NewEncoder(w).Encode(obj{"accountId": user, "blobId": "blob", "size": len(raw)})
+				case "/download/" + user + "/source-blob/message.eml":
+					w.Header().Set("Content-Type", "message/rfc822")
+					_, _ = io.WriteString(w, saved)
 				case "/jmap/":
 					var request struct{ MethodCalls [][3]json.RawMessage }
 					if json.NewDecoder(r.Body).Decode(&request) != nil || len(request.MethodCalls) != 1 {
@@ -70,6 +77,7 @@ func TestJMAPSendIntentWithIncompleteAcknowledgment(t *testing.T) {
 					}
 					var method string
 					var args struct {
+						IDs                  []string
 						Emails               map[string]any
 						Create               map[string]struct{ IdentityID, EmailID string }
 						OnSuccessUpdateEmail map[string]map[string]any
@@ -87,10 +95,24 @@ func TestJMAPSendIntentWithIncompleteAcknowledgment(t *testing.T) {
 						}
 					case "Identity/get":
 						result["list"] = []obj{{"id": user, "email": user}}
+					case "Email/get":
+						if !tc.draft || len(args.IDs) != 1 || args.IDs[0] != "source" {
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						result["list"] = []obj{{
+							"id": "source", "blobId": "source-blob", "threadId": "thread",
+							"mailboxIds": obj{"drafts": true}, "keywords": obj{"$draft": true},
+							"size": len(saved), "receivedAt": "2026-11-28T08:10:00Z",
+						}}
 					case "Email/import":
 						imports.Add(1)
+						id := "email"
+						if tc.ack == "original" {
+							id = "source"
+						}
 						for key := range args.Emails {
-							result["created"] = obj{key: obj{"id": "email"}}
+							result["created"] = obj{key: obj{"id": id}}
 						}
 					case "EmailSubmission/set":
 						submissions.Add(1)
@@ -135,6 +157,25 @@ func TestJMAPSendIntentWithIncompleteAcknowledgment(t *testing.T) {
 			}
 			defer session.Close(t.Context())
 			path := filepath.Join(t.TempDir(), "mailbox.sqlite")
+			var draft core.Object
+			if tc.draft {
+				draft, err = session.Mailbox().(core.MailMessageMIMEReader).ReadMailMessageMIME(
+					t.Context(), "folder:drafts", "message:source:drafts", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store, err := sqlite.Open(t.Context(), path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stale := draft
+				stale.Revision++
+				_, err = NewMailSender(store, "test-jmap").SendDraft(t.Context(), session, stale)
+				store.Close()
+				if !errors.Is(err, core.ErrConflict) || uploads.Load() != 0 {
+					t.Fatalf("stale draft = %v, uploads = %d", err, uploads.Load())
+				}
+			}
 			run := func(raw string, want error) {
 				t.Helper()
 				store, err := sqlite.Open(t.Context(), path)
@@ -142,7 +183,14 @@ func TestJMAPSendIntentWithIncompleteAcknowledgment(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer store.Close()
-				_, err = NewMailSender(store, "test-jmap").SendMIME(t.Context(), session, "intent@example.invalid", []byte(raw))
+				sender := NewMailSender(store, "test-jmap")
+				if tc.draft {
+					inputDraft := draft
+					inputDraft.MIME = []byte(raw)
+					_, err = sender.SendDraft(t.Context(), session, inputDraft)
+				} else {
+					_, err = sender.SendMIME(t.Context(), session, "intent@example.invalid", []byte(raw))
+				}
 				if !errors.Is(err, want) {
 					t.Fatalf("submission result = %v, want %v", err, want)
 				}
@@ -150,7 +198,11 @@ func TestJMAPSendIntentWithIncompleteAcknowledgment(t *testing.T) {
 			run(input, tc.want)
 			run(input, tc.want)
 			run(strings.Replace(input, "Synthetic", "Changed", 1), core.ErrConflict)
-			if uploads.Load() != 1 || imports.Load() != 1 || submissions.Load() != 1 {
+			wantSubmissions := int32(1)
+			if tc.ack == "original" {
+				wantSubmissions = 0
+			}
+			if uploads.Load() != 1 || imports.Load() != 1 || submissions.Load() != wantSubmissions {
 				t.Fatal("correlated retry repeated a native write")
 			}
 		})

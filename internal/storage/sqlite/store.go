@@ -19,7 +19,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 30
+const schemaVersion = 32
 
 type Store struct {
 	db *sql.DB
@@ -630,6 +630,70 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			PRAGMA user_version = 30;
 		`); err != nil {
 			return fmt.Errorf("create SQLite schema version 30: %w", err)
+		}
+		fallthrough
+	case 30:
+		if _, err := tx.ExecContext(ctx, `
+			CREATE TABLE journal_typed (
+				mailbox_id TEXT NOT NULL REFERENCES mailboxes(mailbox_id),
+				revision INTEGER NOT NULL CHECK (revision > 0),
+				kind INTEGER NOT NULL CHECK (kind BETWEEN 1 AND 4),
+				object_id TEXT NOT NULL,
+				parent_id TEXT NOT NULL,
+				previous_parent_id TEXT NOT NULL,
+				object_kind INTEGER NOT NULL DEFAULT 0 CHECK (object_kind BETWEEN 0 AND 4),
+				observed_at INTEGER,
+				PRIMARY KEY (mailbox_id, revision)
+			) STRICT;
+			INSERT INTO journal_typed SELECT mailbox_id, revision, kind, object_id, parent_id,
+				previous_parent_id, object_kind, observed_at FROM journal;
+			DROP TABLE journal;
+			ALTER TABLE journal_typed RENAME TO journal;
+			CREATE INDEX journal_object_revision ON journal (mailbox_id, object_id, revision DESC);
+			CREATE INDEX journal_kind_revision ON journal (mailbox_id, object_kind, revision);
+			CREATE TABLE dav_collection_checkpoints (
+				mailbox_id TEXT NOT NULL REFERENCES mailboxes(mailbox_id),
+				folder_id TEXT NOT NULL CHECK (folder_id != ''),
+				item_kind INTEGER NOT NULL CHECK (item_kind IN (3, 4)),
+				token TEXT NOT NULL CHECK (length(token) BETWEEN 1 AND 4096),
+				sequence INTEGER NOT NULL CHECK (sequence > 0),
+				PRIMARY KEY (mailbox_id, folder_id)
+			) STRICT;
+			CREATE TABLE dav_collection_members (
+				mailbox_id TEXT NOT NULL,
+				folder_id TEXT NOT NULL,
+				object_id TEXT NOT NULL CHECK (object_id != ''),
+				href TEXT NOT NULL CHECK (length(href) BETWEEN 1 AND 4096),
+				etag TEXT NOT NULL CHECK (length(etag) BETWEEN 1 AND 4096),
+				PRIMARY KEY (mailbox_id, folder_id, object_id),
+				UNIQUE (mailbox_id, folder_id, href),
+				FOREIGN KEY (mailbox_id, folder_id)
+					REFERENCES dav_collection_checkpoints(mailbox_id, folder_id)
+			) STRICT;
+			PRAGMA user_version = 31;
+		`); err != nil {
+			return fmt.Errorf("create SQLite schema version 31: %w", err)
+		}
+		fallthrough
+	case 31:
+		if _, err := tx.ExecContext(ctx, `
+			CREATE TABLE mapi_draft_replacements (
+				mailbox_id TEXT NOT NULL,
+				counter INTEGER NOT NULL,
+				folder INTEGER NOT NULL,
+				native_folder TEXT NOT NULL CHECK (length(native_folder) BETWEEN 1 AND 4096),
+				source TEXT NOT NULL CHECK (length(source) BETWEEN 1 AND 4096),
+				revision BLOB NOT NULL CHECK (length(revision) = 8),
+				reference TEXT NOT NULL CHECK (length(reference) = 32),
+				mime_digest BLOB NOT NULL CHECK (length(mime_digest) = 32),
+				PRIMARY KEY (mailbox_id, counter),
+				UNIQUE (mailbox_id, reference),
+				FOREIGN KEY (mailbox_id, counter) REFERENCES mapi_object_ids(mailbox_id, counter) ON DELETE CASCADE,
+				FOREIGN KEY (mailbox_id, folder) REFERENCES mapi_object_ids(mailbox_id, counter)
+			) STRICT;
+			PRAGMA user_version = 32;
+		`); err != nil {
+			return fmt.Errorf("create SQLite schema version 32: %w", err)
 		}
 	case schemaVersion:
 	default:

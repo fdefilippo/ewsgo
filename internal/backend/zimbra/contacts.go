@@ -159,6 +159,10 @@ func readContact(n node, folder core.ID) (core.Contact, error) {
 			reference = [16]byte{}
 		}
 	}
+	birthday := values["birthday"]
+	if date, err := time.Parse(time.DateOnly, birthday); err != nil || date.Year() < 1 {
+		birthday = ""
+	}
 	return core.Contact{
 		ImportReference: reference,
 		Identity: core.Object{
@@ -172,7 +176,7 @@ func readContact(n node, folder core.ID) (core.Contact, error) {
 		FileAs: n.get("fileAsStr"), DisplayName: displayName, GivenName: values["firstName"],
 		MiddleName: values["middleName"], Surname: values["lastName"], Nickname: values["nickname"],
 		CompanyName: values["company"], Department: values["department"], JobTitle: values["jobTitle"],
-		WebPage: values["workURL"], Notes: values["notes"],
+		WebPage: values["workURL"], Notes: values["notes"], Birthday: birthday,
 		Emails:          [3]string{values["email"], values["email2"], values["email3"]},
 		BusinessAddress: address("work"), HomeAddress: address("home"), OtherAddress: address("other"),
 		BusinessPhone: values["workPhone"], BusinessPhone2: values["workPhone2"],

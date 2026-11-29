@@ -57,6 +57,7 @@ type Contact struct {
 
 	FileAs, DisplayName, GivenName, MiddleName, Surname, Nickname string
 	CompanyName, Department, JobTitle, WebPage, Notes             string
+	Birthday                                                      string // YYYY-MM-DD when the full date is known.
 	Emails                                                        [3]string
 	BusinessAddress, HomeAddress, OtherAddress                    ContactAddress
 	BusinessPhone, BusinessPhone2, HomePhone, HomePhone2          string

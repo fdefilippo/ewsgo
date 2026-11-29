@@ -18,7 +18,7 @@ import (
 var contactAttributes = map[core.ContactField]string{
 	"DisplayName": "fullName", "GivenName": "firstName", "Surname": "lastName",
 	"MiddleName": "middleName", "Nickname": "nickname", "CompanyName": "company",
-	"Department": "department", "JobTitle": "jobTitle", "BusinessHomePage": "workURL", "Body": "notes",
+	"Department": "department", "JobTitle": "jobTitle", "BusinessHomePage": "workURL", "Body": "notes", "Birthday": "birthday",
 	"EmailAddress1": "email", "EmailAddress2": "email2", "EmailAddress3": "email3",
 	"BusinessPhone": "workPhone", "BusinessPhone2": "workPhone2", "HomePhone": "homePhone",
 	"HomePhone2": "homePhone2", "MobilePhone": "mobilePhone", "BusinessFax": "workFax",

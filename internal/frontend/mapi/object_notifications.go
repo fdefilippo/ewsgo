@@ -394,6 +394,14 @@ func (s *ramStore) projectObjectNotification(ctx context.Context, event Notifica
 			n.oldParent, ok = folder(event.PreviousParent, true)
 		}
 	case core.Message:
+		for _, draft := range s.draftReplacements {
+			if event.ID == draft.Source || s.byMessage[messageKey{id: event.ID}] == 0 &&
+				(draft.NativeFolder == parent || draft.NativeFolder == event.PreviousParent) {
+				// Reconciliation must bind any new native version to the old MID
+				// before the journal can allocate an identity or report removal.
+				return objectNotification{}, core.ErrOutcomeUnknown
+			}
+		}
 		if placement := s.outboxDrafts[event.ID]; placement.folder != "" && placement.folder == parent &&
 			(event.Kind == core.Created || event.Kind == core.Updated) {
 			// These saves are visible under the Outbox FID via the local journal.
@@ -440,6 +448,10 @@ func (s *ramStore) projectObjectNotification(ctx context.Context, event Notifica
 						// Keep the journal position until the MID is resolved.
 						return objectNotification{}, core.ErrOutcomeUnknown
 					}
+				}
+				if event.Kind == core.Deleted {
+					// A native delete cannot supply an identity the client never saw.
+					return objectNotification{}, core.ErrNotFound
 				}
 			}
 			if n.mid == 0 {

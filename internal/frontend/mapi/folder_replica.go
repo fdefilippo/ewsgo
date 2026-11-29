@@ -208,6 +208,9 @@ func (s *ramStore) loadReplica(ctx context.Context, backing boundReplica) (err e
 	if err := s.loadDraftReplica(snapshot.Drafts); err != nil {
 		return err
 	}
+	if err := s.loadDraftReplacements(snapshot.DraftReplacements); err != nil {
+		return err
+	}
 	if err := s.loadFolderCreations(snapshot.FolderCreations); err != nil {
 		return err
 	}

@@ -353,12 +353,12 @@ func (s *ramStore) updateAppointmentImport(ctx context.Context, session core.Ses
 		(patch.Location != nil && after.Location != *patch.Location) {
 		return 0, core.ErrOutcomeUnknown
 	}
-	return s.publishAppointmentImportEdit(ctx, d, current, before, after)
+	return s.publishAppointmentImportEdit(ctx, d, current, after)
 }
 
-func (s *ramStore) publishAppointmentImportEdit(ctx context.Context, d *mailImportDraft, current messageVersion, before, after core.Appointment) (uint64, error) {
+func (s *ramStore) publishAppointmentImportEdit(ctx context.Context, d *mailImportDraft, current messageVersion, after core.Appointment) (uint64, error) {
 	obj, err := calendarAppointmentMessage(after, d.folder)
-	if err != nil || obj.ID != d.editKey.id || obj.Revision < before.Identity.Revision {
+	if err != nil || obj.ID != d.editKey.id {
 		return 0, core.ErrOutcomeUnknown
 	}
 	nodes, err := scopedMessageNodes([]core.Object{obj}, d.folder, false, core.CalendarFolder)

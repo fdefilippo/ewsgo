@@ -39,6 +39,10 @@ func isFolderAggregateTag(tag uint32) bool {
 		id == deletedCountTotalID && (kind == 0 || kind == 0x0003)
 }
 
+func typedFolderCounts(class string) bool {
+	return class == "IPF.Contact" || class == "IPF.Appointment"
+}
+
 func (s *ramStore) observeFolderAggregates(ctx context.Context, session core.Session, folder core.ID) (folderAggregateValues, error) {
 	return s.observeFolderAggregatesAt(ctx, session, folder, nil)
 }

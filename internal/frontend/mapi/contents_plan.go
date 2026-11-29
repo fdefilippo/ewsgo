@@ -94,7 +94,7 @@ func contentsProjectionSchema(normal, associated bool) func(contentsProperty) bo
 		}
 		if normal {
 			switch tag {
-			case flagStatusTag, flagCompleteTimeTag, followupIconTag, hasDAMs:
+			case flagStatusTag, flagCompleteTimeTag, followupIconTag, hasDAMs, ownerAppointmentIDTag:
 				return true
 			case 0x003d001f, 0x0e1d001f, 0x0070001f, 0x00710102, 0x30130102, 0x3016000b:
 				return true

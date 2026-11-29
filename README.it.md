@@ -27,7 +27,10 @@ richiedere più tempo della riapertura di un profilo Outlook già popolato.
 
 Il [backend JMAP Mail in anteprima](docs/jmap.md) offre sincronizzazione EWS,
 lettura di MIME e allegati e invio MIME quando il server dichiara JMAP
-Submission. MailCraft è stato verificato su un server Cyrus indipendente.
+Submission. Su Cyrus IMAP 3.10.2 le prove hanno verificato anche contatti
+e calendari personali tramite CalDAV/CardDAV, comprese le ricorrenze e le
+risposte agli inviti da Outlook classico. La guida riporta le modalità
+Outlook verificate e i limiti attuali.
 [Contratto backend v1](docs/backend-contract-v1.md)
 
 Il backend Zimbra include `ewsgo-rules` per le regole di Outlook, le cartelle
@@ -53,6 +56,10 @@ sudo systemctl enable --now ewsgo.service
 Configura il client EWS su `https://gateway.example.org:8443/EWS/Exchange.asmx`
 e accedi con l’account del backend. [Guida Zimbra](docs/zimbra.md) ·
 [Guida JMAP](docs/jmap.md)
+
+Con Cyrus, abilita JMAP su HTTPS e predisponi la casella prima di configurare
+EWSGo. Configura un server SMTP per l’invio e la consegna da SMTP a Cyrus via
+LMTP per la ricezione. [Prerequisiti Cyrus](docs/jmap.md#cyrus-prerequisites)
 
 ## Compilazione dai sorgenti
 

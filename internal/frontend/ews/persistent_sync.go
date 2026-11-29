@@ -71,8 +71,18 @@ func (h *Handler) persistentChanges(r *http.Request, op node, session core.Sessi
 			return syncError(operation, core.ErrNotFound)
 		}
 	}
-	if err := h.journal.refresh(ctx, session); err != nil {
-		return syncError(operation, err)
+	var refreshErr error
+	if kind == core.ContactItem || kind == core.AppointmentItem {
+		source, ok := box.(core.GroupwareSync)
+		if !ok {
+			return syncError(operation, core.ErrUnsupported)
+		}
+		refreshErr = source.RefreshGroupware(ctx, folder, kind)
+	} else {
+		refreshErr = h.journal.refresh(ctx, session)
+	}
+	if refreshErr != nil {
+		return syncError(operation, refreshErr)
 	}
 	page, err := h.journal.store.Collection(ctx, mailbox.MailboxID, kind, folder, state.Cursor, limit)
 	if err != nil {
@@ -97,7 +107,13 @@ func (h *Handler) persistentChanges(r *http.Request, op node, session core.Sessi
 	}
 	changes := make([]node, 0, len(page.Changes))
 	for _, change := range page.Changes {
-		wireChange, err := h.projectChange(ctx, get, scope, kind, folder, change, shape)
+		var wireChange node
+		var err error
+		if kind == core.ContactItem || kind == core.AppointmentItem {
+			wireChange, err = h.projectGroupwareChange(ctx, box, scope, kind, folder, change, shape)
+		} else {
+			wireChange, err = h.projectChange(ctx, get, scope, kind, folder, change, shape)
+		}
 		if err != nil {
 			return syncError(operation, err)
 		}
@@ -108,11 +124,55 @@ func (h *Handler) persistentChanges(r *http.Request, op node, session core.Sessi
 	state.Cursor = page.Next
 	data, _ := json.Marshal(state)
 	last := "IncludesLastFolderInRange"
-	if kind == core.Message {
+	if kind != core.Folder {
 		last = "IncludesLastItemInRange"
 	}
 	return []node{success(operation, el(messages, "SyncState", h.sign(data)),
 		el(messages, last, strconv.FormatBool(!page.More)), el(messages, "Changes", "", changes...))}
+}
+
+func (h *Handler) projectGroupwareChange(ctx context.Context, box core.Mailbox, scope core.Scope, kind core.Kind, folder core.ID, change core.Change, shape responseShape) (node, error) {
+	if change.Kind == core.Deleted {
+		id := h.itemID(scope, core.Object{ID: change.ID, Parent: folder, Kind: kind})
+		return el(types, "Delete", "", at(el(types, "ItemId", ""), "Id", id)), nil
+	}
+	var item node
+	var identity core.Object
+	var err error
+	switch kind {
+	case core.ContactItem:
+		reader, ok := box.(core.ContactReader)
+		if !ok {
+			return node{}, core.ErrUnsupported
+		}
+		var contact core.Contact
+		contact, err = reader.GetContact(ctx, folder, change.ID)
+		identity = contact.Identity
+		item = h.contact(scope, contact, true)
+	case core.AppointmentItem:
+		reader, ok := box.(core.AppointmentContentsReader)
+		if !ok {
+			return node{}, core.ErrUnsupported
+		}
+		var appointment core.Appointment
+		appointment, err = reader.GetCalendarAppointment(ctx, folder, change.ID)
+		identity = appointment.Identity
+		item = h.appointment(scope, appointment)
+	}
+	if errors.Is(err, core.ErrNotFound) {
+		return node{}, nil
+	}
+	if err != nil {
+		return node{}, err
+	}
+	if identity.ID != change.ID || identity.Parent != folder || identity.Kind != kind {
+		return node{}, core.ErrNotFound
+	}
+	operation := "Update"
+	if change.Kind == core.Created {
+		operation = "Create"
+	}
+	return el(types, operation, "", shape.apply(item)), nil
 }
 
 func (h *Handler) projectChange(ctx context.Context, get func(context.Context, core.ID) (core.Object, error), scope core.Scope, kind core.Kind, folder core.ID, change core.Change, shape responseShape) (node, error) {

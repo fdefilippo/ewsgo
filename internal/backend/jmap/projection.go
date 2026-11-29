@@ -146,7 +146,7 @@ func (s *session) reconcile(ctx context.Context, projection core.NativeProjectio
 		changes.observe(o.ID, o.Parent, o.Kind, f.digest())
 	}
 	placements := 0
-	err = s.scanIDs(ctx, "Email", maxEmails, func(ids []string) error {
+	err = s.scanIDs(ctx, "Email", nil, maxEmails, func(ids []string) error {
 		page, err := s.getEmails(ctx, ids)
 		if err != nil {
 			return err
@@ -188,7 +188,7 @@ func (s *session) fenceStates(ctx context.Context, state nativeState) error {
 	return nil
 }
 
-func (s *session) scanIDs(ctx context.Context, kind string, maxObjects int, visit func([]string) error) error {
+func (s *session) scanIDs(ctx context.Context, kind string, filter map[string]any, maxObjects int, visit func([]string) error) error {
 	seen := make(map[string]bool)
 	var queryState string
 	total := -1
@@ -201,6 +201,9 @@ func (s *session) scanIDs(ctx context.Context, kind string, maxObjects int, visi
 			Total      *int     `json:"total"`
 		}
 		args := map[string]any{"position": position, "limit": s.getLimit, "calculateTotal": true}
+		if filter != nil {
+			args["filter"] = filter
+		}
 		if kind == "Email" {
 			args["collapseThreads"] = false
 		}

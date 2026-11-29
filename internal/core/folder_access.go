@@ -67,6 +67,10 @@ const (
 
 type AccessRights uint32
 
+// FolderEffectiveRights describes verified operations exposed for the current
+// caller. The absence of this property means the rights are unknown.
+var FolderEffectiveRights = Key{Set: WellKnown.Set, Name: "folderEffectiveRights"}
+
 const (
 	AccessReadItems AccessRights = 1 << iota
 	AccessCreateItems

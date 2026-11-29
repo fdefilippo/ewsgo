@@ -363,6 +363,22 @@ func TestPermissionsTableServiceCalendarAndSameBatch(t *testing.T) {
 	if len(permissionsRows(t, cal)) != 2 || native.specialCalls == 0 || len(table.rows) != 2 {
 		t.Fatal("Calendar IncludeFreeBusy empty complete ACL")
 	}
+	cal.run([]byte{1, 4, 2})
+	acl.access.Grants = []core.AccessGrant{
+		{Kind: core.AccessPublic, Rights: core.AccessFreeBusySimple},
+		{Kind: core.AccessAuthenticated, Rights: core.AccessFreeBusyDetailed},
+	}
+	for _, test := range []struct {
+		flags               byte
+		defaultRights, anon uint32
+	}{{flags: 2, defaultRights: 0x1800, anon: 0x800}, {flags: 0}} {
+		permissionsOpen(t, cal, test.flags)
+		rows := permissionsRows(t, cal)
+		if len(rows) != 2 || rows[0][2] != test.defaultRights || rows[1][2] != test.anon {
+			t.Fatal("Calendar availability rights did not follow IncludeFreeBusy")
+		}
+		cal.run([]byte{1, 4, 2})
+	}
 	cal.state.mailbox.close()
 	if store.allocator.contents.used != 0 {
 		t.Fatal("Calendar table leak")

@@ -4,6 +4,7 @@
 package mapi
 
 import (
+	"crypto/sha256"
 	"net/mail"
 	"strings"
 	"time"
@@ -21,6 +22,9 @@ var (
 	appointmentLocation   = core.Key{Set: appointmentPropertySet, ID: 0x8208}
 	appointmentDuration   = core.Key{Set: appointmentPropertySet, ID: 0x8213}
 	appointmentAllDay     = core.Key{Set: appointmentPropertySet, ID: 0x8215}
+	appointmentBusy       = core.Key{Set: appointmentPropertySet, ID: 0x8205}
+	appointmentIntended   = core.Key{Set: appointmentPropertySet, ID: 0x8224}
+	appointmentReplyTime  = core.Key{Set: appointmentPropertySet, ID: 0x8220}
 	appointmentStart      = core.Key{Set: commonPropertySet, ID: 0x8516}
 	appointmentEnd        = core.Key{Set: commonPropertySet, ID: 0x8517}
 	appointmentStateFlags = core.Key{Set: appointmentPropertySet, ID: 0x8217}
@@ -42,6 +46,9 @@ var appointmentNamedProperties = []calendarNamedProperty{
 	calendarSearchNamed(appointmentEndWhole, 0x0040),
 	calendarSearchNamed(appointmentDuration, 0x0003),
 	calendarSearchNamed(appointmentAllDay, 0x000b),
+	calendarSearchNamed(appointmentBusy, 0x0003),
+	calendarSearchNamed(appointmentIntended, 0x0003),
+	calendarSearchNamed(appointmentReplyTime, 0x0040),
 	calendarSearchNamed(appointmentStart, 0x0040),
 	calendarSearchNamed(appointmentEnd, 0x0040),
 	calendarSearchNamed(appointmentStateFlags, 0x0003),
@@ -64,12 +71,17 @@ var appointmentNamedProperties = []calendarNamedProperty{
 const (
 	appointmentStartDateTag = 0x00600040
 	appointmentEndDateTag   = 0x00610040
+	ownerAppointmentIDTag   = 0x00620003
 	appointmentBodyTag      = 0x1000001f
+	appointmentSearchKeyTag = 0x300b0102
+	appointmentDisplayToTag = 0x0e04001f
 )
 
 var appointmentFixedProperties = []uint32{
-	appointmentStartDateTag, appointmentEndDateTag, appointmentBodyTag, meetingResponseRequestedTag, meetingReplyRequestedTag,
-	representingEntryTag, senderEntryTag,
+	0x00360003, // PidTagSensitivity.
+	appointmentStartDateTag, appointmentEndDateTag, ownerAppointmentIDTag, appointmentBodyTag, appointmentSearchKeyTag, meetingResponseRequestedTag, meetingReplyRequestedTag,
+	appointmentDisplayToTag,
+	representingEntryTag, senderEntryTag, representingSearchKeyTag, senderSearchKeyTag,
 	0x0042001f, 0x0064001f, 0x0065001f, 0x5d02001f,
 	0x0c1a001f, 0x0c1e001f, 0x0c1f001f, 0x5d01001f,
 }
@@ -86,6 +98,12 @@ func calendarAppointmentMessage(item core.Appointment, parent core.ID) (core.Obj
 	// Keep the identity already assigned to this native item by Reminders.
 	object.ID, object.Kind = core.ID("a:"+native), core.Message
 	object.Properties = mapAppointmentProperties(item)
+	if item.Identity.Properties[core.HasAttachments] == core.Bool(true) ||
+		item.SeriesSchedule != nil && len(item.SeriesSchedule.Exceptions) != 0 {
+		object.Properties[core.HasAttachments] = core.Bool(true)
+	} else if item.Identity.Properties[core.HasAttachments] == core.Bool(false) {
+		object.Properties[core.HasAttachments] = core.Bool(false)
+	}
 	if item.Meeting != nil {
 		if len(item.Meeting.Participants) > core.MaxMailContentMessages {
 			return core.Object{}, core.ErrLimit
@@ -114,11 +132,20 @@ func calendarAppointmentMessage(item core.Appointment, parent core.ID) (core.Obj
 			}
 			object.Recipients = append(object.Recipients, core.Recipient{Kind: kind, Address: attendee.Address, DisplayName: attendee.Name})
 		}
+		var names []string
+		for _, recipient := range object.Recipients {
+			if recipient.Kind == core.RecipientTo {
+				names = append(names, meetingRecipientName(recipient))
+			}
+		}
+		if displayTo := strings.Join(names, "; "); displayTo != "" && len(displayTo) <= maxHierarchyText {
+			object.Properties[core.Key{ID: appointmentDisplayToTag >> 16}] = core.Text(displayTo)
+		}
 	}
 	return object, nil
 }
 
-// For a received meeting, the organizer is the first row when Zimbra
+// For a received meeting, the organizer is the first row when the backend
 // supplied a routable identity. MS-OXCICAL maps ORGANIZER to a recipient
 // with the recipOrganizer flag and a single address book identity.
 func receivedMeetingOrganizer(row messageRow) bool {
@@ -145,17 +172,33 @@ func mapAppointmentProperties(item core.Appointment) core.Properties {
 	if item.Location != "" {
 		properties[appointmentLocation] = core.Text(item.Location)
 	}
+	if value := item.Identity.Properties[core.CalendarSensitivity]; value != nil {
+		properties[core.Key{ID: 0x0036}] = value
+	}
 	if item.Body != "" {
 		properties[core.Key{ID: messageBodyID}] = core.Text(item.Body)
+	}
+	if ownerID, ok := item.Identity.Properties[core.OwnerAppointmentID].(core.Integer); ok {
+		properties[core.Key{ID: ownerAppointmentIDTag >> 16}] = ownerID
 	}
 	if uid := appointmentGlobalIdentity(item.UID); uid != nil {
 		properties[appointmentGlobalID] = uid
 		properties[appointmentCleanID] = uid
+		// The same calendar object keeps its search key across revisions and
+		// copies that preserve the iCalendar UID.
+		key := sha256.Sum256(uid)
+		properties[core.Key{ID: appointmentSearchKeyTag >> 16}] = core.Binary(key[:])
 	}
 	for _, key := range []core.Key{core.MetadataRevision, core.ContentRevision, core.LastModifiedAt, core.IsRead, core.ReminderSet, core.ReminderSignalTime} {
 		if value, ok := item.Identity.Properties[key]; ok {
 			properties[key] = value
 		}
+	}
+	if value := item.Identity.Properties[core.CalendarAvailability]; value != nil {
+		properties[appointmentBusy] = value
+	}
+	if value := item.Identity.Properties[core.CalendarIntendedAvailability]; value != nil {
+		properties[appointmentIntended] = value
 	}
 	switch item.Participation {
 	case core.AppointmentPersonal:
@@ -172,6 +215,9 @@ func mapAppointmentProperties(item core.Appointment) core.Properties {
 		properties[appointmentStateFlags] = state
 	}
 	if item.Meeting != nil {
+		if stamp := item.Meeting.OwnerReplyTime; !stamp.IsZero() {
+			properties[appointmentReplyTime] = core.Timestamp(stamp)
+		}
 		response := core.Integer(5)
 		switch {
 		case item.Meeting.OwnerOrganizer:
@@ -205,6 +251,9 @@ func mapAppointmentProperties(item core.Appointment) core.Properties {
 			entry := smtpOneOffEntry(name, organizer.Address)
 			properties[core.Key{ID: representingEntryTag >> 16}] = entry
 			properties[core.Key{ID: senderEntryTag >> 16}] = entry
+			key := smtpSearchKey(organizer.Address)
+			properties[core.Key{ID: representingSearchKeyTag >> 16}] = key
+			properties[core.Key{ID: senderSearchKeyTag >> 16}] = key
 		}
 	}
 	if zone, ok := encodeAppointmentZoneDefinition(item.StartZone, false); ok {

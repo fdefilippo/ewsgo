@@ -154,6 +154,12 @@ func projectCalendarSearchItem(row messageRow) (projectedMessage, error) {
 		}
 	}
 	if row.special == core.CalendarFolder {
+		if row.object.ID != "" {
+			putContentsValue(values, 0x0e170003, core.Integer(0))
+		}
+		_, _, normalized := openedSubject(row.object.Properties)
+		putContentsValue(values, 0x0e1d001f, normalized)
+		size += 2 * len(normalized)
 		for _, tag := range appointmentFixedProperties {
 			if value := row.object.Properties[core.Key{ID: tag >> 16}]; value != nil {
 				putContentsValue(values, tag, value)
@@ -171,25 +177,17 @@ func projectCalendarSearchItem(row messageRow) (projectedMessage, error) {
 		return projectedMessage{}, err
 	}
 	if hasCalendarRecipientRows(row) {
-		organizer := receivedMeetingOrganizer(row)
-		for index, recipient := range row.object.Recipients {
-			for i, value := range meetingRecipientValues(recipient, organizer && index == 0) {
-				putContentsValue(result.recipients[index], meetingRecipientColumns[i], value)
-				switch data := value.(type) {
-				case core.Binary:
-					result.bytes += len(data)
-				case core.Text:
-					result.bytes += 2 * len(data)
-				}
-			}
-		}
+		projectMeetingRecipientFields(&result, row.object.Recipients, receivedMeetingOrganizer(row))
 	}
 	return result, nil
 }
 
 func calendarVariableProperty(tag uint32) bool {
 	id, kind := uint16(tag>>16), uint16(tag)
-	if id == uint16(appointmentBodyTag>>16) {
+	if id == uint16(appointmentSearchKeyTag>>16) {
+		return kind == 0 || kind == 0x0102
+	}
+	if id == uint16(appointmentBodyTag>>16) || id == uint16(appointmentDisplayToTag>>16) {
 		return kind == 0 || kind == 0x001e || kind == 0x001f
 	}
 	return id >= 0x8001 && id <= 0xfffe && (kind == 0 || kind == 0x001e || kind == 0x001f || kind == 0x0102)

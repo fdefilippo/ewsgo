@@ -6,6 +6,7 @@ package ews
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"ewsgo/internal/core"
@@ -82,10 +83,27 @@ func parseAppointmentCreate(item node) (core.Appointment, error) {
 			return core.Appointment{}, core.ErrInvalid
 		}
 		seen[name] = true
-		if len(field.Children) != 0 && name != "Recurrence" {
+		if len(field.Children) != 0 && name != "Recurrence" && name != "ExtendedProperty" {
 			return core.Appointment{}, core.ErrUnsupported
 		}
 		switch name {
+		case "ExtendedProperty":
+			if !personalAppointmentFlag(field) {
+				return core.Appointment{}, core.ErrUnsupported
+			}
+		case "LegacyFreeBusyStatus":
+			if field.Text != "Busy" {
+				return core.Appointment{}, core.ErrUnsupported
+			}
+		case "Importance":
+			if field.Text != "Normal" {
+				return core.Appointment{}, core.ErrUnsupported
+			}
+		case "IsResponseRequested", "AllowNewTimeProposal":
+			// These options have no effect on a personal appointment.
+			if _, err := xmlBool(field.Text); err != nil {
+				return core.Appointment{}, err
+			}
 		case "ItemClass":
 			if field.Text != "IPM.Appointment" {
 				return core.Appointment{}, core.ErrUnsupported
@@ -158,6 +176,17 @@ func parseAppointmentCreate(item node) (core.Appointment, error) {
 		appointment.Start, appointment.End = start, end
 	}
 	return appointment, nil
+}
+
+func personalAppointmentFlag(property node) bool {
+	if len(property.Children) != 2 || strings.TrimSpace(property.Text) != "" {
+		return false
+	}
+	uri, value := property.Children[0], property.Children[1]
+	return isElement(uri, types, "ExtendedFieldURI") && len(uri.Children) == 0 && len(uri.Attrs) == 3 &&
+		strings.EqualFold(uri.attr("PropertySetId"), "00062002-0000-0000-C000-000000000046") &&
+		uri.attr("PropertyId") == "33303" && uri.attr("PropertyType") == "Integer" &&
+		isElement(value, types, "Value") && len(value.Children) == 0 && value.Text == "0"
 }
 
 func appointmentTime(stamp time.Time, allDay bool) (time.Time, error) {

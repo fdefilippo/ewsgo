@@ -15,9 +15,10 @@ const ropGetPropertiesAll byte = 0x08
 var (
 	logonPropertyTags  = []uint32{logonUserEntryID<<16 | 0x0102, logonOwnerEntryID<<16 | 0x0102, 0x661c001f}
 	folderPropertyTags = []uint32{
-		folderHiddenTag, folderAccessTag, 0x3001001f, 0x3004001f, 0x36010003, 0x36020003, 0x36030003, 0x360a000b,
+		folderHiddenTag, folderAccessTag, folderRightsTag, 0x3001001f, 0x3004001f, 0x36010003, 0x36020003, 0x36030003, 0x360a000b,
 		0x3613001f, remindersOnlineEntryID<<16 | 0x0102, 0x36d81102, 0x36d90102, 0x36da0102, 0x36de0003, 0x66380003,
 		0x670a0040, 0x670b0003, 0x67480014, 0x67490014, folderEntryIDTag, parentFolderEntryIDTag, ostPropertyTag, freeBusyEntryIDsTag,
+		recordKeyTag, storeRecordKeyTag, folderModifiedTag,
 	}
 	messagePropertyTags = []uint32{
 		0x001a001f, 0x0037001f, 0x003d001f, 0x0e060040, 0x0e1d001f, 0x0ff70003,

@@ -194,6 +194,15 @@ func (table *contentsTable) appendMessageRows(ctx context.Context, identity core
 			projected = change.payload
 		}
 		values := projected.values
+		if hasAttachments, known := row.object.Properties[core.HasAttachments].(core.Bool); row.special == core.CalendarFolder && known {
+			// The table can advertise attachments that require a separate read.
+			putContentsValue(values, 0x0e1b000b, hasAttachments)
+			if hasAttachments {
+				flags, _ := values[fixedContentsProperty(0x0e070003)].(core.Integer)
+				putContentsValue(values, 0x0e070003, flags|0x10)
+			}
+			projected.bytes += 64
+		}
 		if categories, ok := row.object.Properties[core.MailCategories].(core.Strings); ok && len(categories) != 0 && row.special == 0 && !row.associated {
 			values[keywordsValuesProperty] = categories
 			*used += 64
@@ -298,6 +307,10 @@ func (t *SessionTransport) openContentsTable(ctx context.Context, session core.S
 	handles[op.Output] = handle
 	if op.ID == 0x3e || op.ID == ropGetRulesTable {
 		return ropError(op.ID, op.Output, 0)
+	}
+	if diagnostic != nil && table.special == core.CalendarFolder {
+		diagnostic.calendarOpened = true
+		diagnostic.calendarOpenRows = uint32(len(table.rows))
 	}
 	return append32(ropError(op.ID, op.Output, 0), uint32(len(table.rows)))
 }
@@ -416,6 +429,8 @@ func (t *SessionTransport) executeTable(ctx context.Context, session core.Sessio
 				queryDiagnostic = &diagnostic.attachmentTable
 			case !table.hierarchy && table.flags&tableSoftDeletes != 0:
 				queryDiagnostic = &diagnostic.recoverableTable.tableQueryDiagnostic
+			case table.special == core.CalendarFolder:
+				queryDiagnostic = &diagnostic.calendarTable
 			}
 		}
 		if queryDiagnostic != nil {

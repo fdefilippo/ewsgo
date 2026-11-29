@@ -137,3 +137,48 @@ func testUncertainContactCreate(t *testing.T, acknowledged bool) {
 		t.Fatal("MID assigned to an unacknowledged creation", err)
 	}
 }
+
+type opaqueRevisionContactMailbox struct{ *uncertainContactMailbox }
+
+func (b *opaqueRevisionContactMailbox) UpdateContact(_ context.Context, expected core.Contact, patch core.ContactPatch) (core.Contact, error) {
+	if expected.Identity.ID != b.created.Identity.ID || expected.Identity.Revision != b.created.Identity.Revision {
+		return core.Contact{}, core.ErrConflict
+	}
+	b.created.DisplayName = patch["DisplayName"]
+	b.created.Identity.Revision = 1
+	b.created.Identity.Properties[core.MetadataRevision] = core.Integer(1)
+	b.created.Identity.Properties[core.ContentRevision] = core.Integer(1)
+	return b.created, nil
+}
+
+func TestContactDraftAcceptsNewOpaqueRevision(t *testing.T) {
+	f, contacts := newContactsFixture(t)
+	ctx := t.Context()
+	contact := core.Contact{DisplayName: "Original name", Identity: core.Object{
+		ID: "contact:42", Kind: core.ContactItem, Parent: contacts.contacts.ID, Revision: 9,
+		Properties: core.Properties{
+			core.MetadataRevision: core.Integer(9), core.ContentRevision: core.Integer(9),
+			core.LastModifiedAt: core.Timestamp(time.Now().UTC()),
+		},
+	}}
+	box := &opaqueRevisionContactMailbox{&uncertainContactMailbox{contactsMailbox: contacts, created: contact}}
+	f.session = &testSession{box: box}
+	object, code := f.state.mailbox.object(f.handles[0], 4)
+	if code != 0 {
+		t.Fatal("private store not open")
+	}
+	store := object.binding.store
+	fid, err := store.specialFolderFID(ctx, f.session, contactsMetadataRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object.fid = fid
+	draft := &contactDraft{base: contact, patch: core.ContactPatch{"DisplayName": "Updated name"}}
+	object.message = &openedMessage{contactDraft: draft}
+	if err := draft.save(ctx, f.session, object, 2); err != nil {
+		t.Fatal(err)
+	}
+	if draft.base.DisplayName != "Updated name" || draft.base.Identity.Revision != 1 || object.message.mid == 0 {
+		t.Fatal("save did not publish the verified contact with the new opaque revision")
+	}
+}

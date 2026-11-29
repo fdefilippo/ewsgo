@@ -74,6 +74,13 @@ func copyMessageTo(ctx context.Context, session core.Session, objects *mailboxOb
 	if request.included != nil && (target.message == nil) != (source.message == nil) {
 		return fail(0x80040306) // MAPI_E_DECLINE_COPY.
 	}
+	if op.ID == ropCopyProperties && target.binding == source.binding && target.message != nil &&
+		target.message.appointmentRevision != 0 && source.message != nil && source.message.meetingProcessEdit {
+		if err := copyMeetingRequestAttachments(ctx, session, source, target, request); err != nil {
+			return fail(faiError(err, false))
+		}
+		return propertyProblemsResponse(op.ID, op.Input, nil)
+	}
 	if target.binding != source.binding || target.message == nil || source.message == nil ||
 		target.message.mailDraft == nil || source.message.mailDraft == nil {
 		return fail(NotSupported)

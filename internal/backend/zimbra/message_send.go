@@ -6,8 +6,6 @@ package zimbra
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/mail"
 	"strings"
@@ -41,7 +39,7 @@ func (m *mailbox) StageMailSend(ctx context.Context, intent core.SendIntent, mim
 		if end := bytes.IndexByte(mime, '\n'); end > 0 && mime[end-1] == '\r' {
 			lineEnding = "\r\n"
 		}
-		mime = append([]byte("Message-ID: <"+sendInternetID(intent.ID)+">"+lineEnding), mime...)
+		mime = append([]byte("Message-ID: <"+core.SubmissionMessageID(intent.ID)+">"+lineEnding), mime...)
 		if int64(len(mime)) > m.native.client.mimeLimit {
 			return nil, core.ErrLimit
 		}
@@ -119,7 +117,7 @@ func (m *mailbox) ObserveMailSend(ctx context.Context, intent core.SendIntent) (
 		return core.SendObservation{}, core.ErrInvalid
 	}
 	draft, draftErr := m.observeSendDraft(ctx, intent.Input)
-	sent, sentErr := m.findSentSubmission(ctx, sendInternetID(intent.ID))
+	sent, sentErr := m.findSentSubmission(ctx, core.SubmissionMessageID(intent.ID))
 	return core.SendObservation{Draft: draft, SentCandidate: sent}, errors.Join(draftErr, sentErr)
 }
 
@@ -173,9 +171,4 @@ func (m *mailbox) findSentSubmission(ctx context.Context, internetID string) (co
 		return id, nil
 	}
 	return "", nil
-}
-
-func sendInternetID(uid string) string {
-	digest := sha256.Sum256([]byte("ewsgo-sent-message:" + uid))
-	return hex.EncodeToString(digest[:16]) + "@ewsgo.invalid"
 }

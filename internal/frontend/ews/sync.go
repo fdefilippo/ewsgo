@@ -203,7 +203,22 @@ func (h *Handler) syncItems(r *http.Request, op node, s core.Session, shape resp
 	}
 	limit = min(limit, h.pageSize)
 	if h.journal != nil {
-		return h.persistentChanges(r, op, s, folder, core.Message, limit, shape)
+		kind := core.Message
+		if box := s.Mailbox(); box != nil {
+			if _, supportsGroupware := box.(core.GroupwareSync); supportsGroupware {
+				selected, err := box.Get(r.Context(), folder)
+				if err != nil {
+					return syncError("SyncFolderItems", err)
+				}
+				switch selected.Properties[core.GroupwareFolderClass] {
+				case core.Text("IPF.Contact"):
+					kind = core.ContactItem
+				case core.Text("IPF.Appointment"):
+					kind = core.AppointmentItem
+				}
+			}
+		}
+		return h.persistentChanges(r, op, s, folder, kind, limit, shape)
 	}
 	source, ok := s.Mailbox().(core.FolderSync)
 	if !ok {

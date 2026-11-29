@@ -84,6 +84,10 @@ func (s *Store) LoadMAPIReplica(ctx context.Context, mailboxID string) (_ MAPIRe
 	if err != nil {
 		return MAPIReplicaSnapshot{}, err
 	}
+	replacements, err := loadMAPIDraftReplacements(ctx, tx, mailboxID, version.HighWater)
+	if err != nil {
+		return MAPIReplicaSnapshot{}, err
+	}
 	values, err := loadMAPIFolderValues(ctx, tx, mailboxID)
 	if err != nil {
 		return MAPIReplicaSnapshot{}, err
@@ -113,7 +117,7 @@ func (s *Store) LoadMAPIReplica(ctx context.Context, mailboxID string) (_ MAPIRe
 	}
 	return MAPIReplicaSnapshot{
 		Version: version, Bindings: mappings, Reserved: reserved, Projection: projection, FAI: fai, Drafts: drafts, FolderValues: values, FolderCreations: creations, ForeignReplicas: foreign, MessageMoves: moves,
-		MessageImports: imports, Spooler: spooler,
+		MessageImports: imports, Spooler: spooler, DraftReplacements: replacements,
 	}, nil
 }
 
@@ -204,6 +208,7 @@ func (s *Store) CommitMAPIReplica(ctx context.Context, mailboxID string, expecte
 	if mutation.Stage != 0 && (!validStagedNamespace(mutation.Stage) || mutation.HighWater != expected.HighWater+1 ||
 		bindingCount != 0 || len(mutation.Projection) != 0 || mutation.FAI != nil ||
 		len(mutation.Drafts)+len(mutation.ForgetDrafts)+len(mutation.FolderValues) != 0 ||
+		mutation.DraftReplacement != nil || mutation.ReplacementTarget != "" || mutation.CancelReplacement ||
 		mutation.FolderCreation != nil || mutation.ForgetFolderCreation != 0 || mutation.ForeignReplica != ([16]byte{}) ||
 		mutation.Spooler != nil || mutation.ForgetSpooler != 0 || mutation.ResolveSpooler != 0 ||
 		mutation.MessageMove != nil || mutation.CancelMessageMove != 0 || mutation.MessageImport != nil || mutation.ImportAction != 0) {
@@ -290,6 +295,9 @@ func (s *Store) CommitMAPIReplica(ctx context.Context, mailboxID string, expecte
 		}
 	}
 	if err := writeMAPIDraftPlacements(ctx, tx, mailboxID, mutation); err != nil {
+		return err
+	}
+	if err := writeMAPIDraftReplacement(ctx, tx, mailboxID, expected.HighWater, mutation); err != nil {
 		return err
 	}
 	if err := writeMAPISpooler(ctx, tx, mailboxID, mutation); err != nil {

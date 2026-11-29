@@ -80,6 +80,20 @@ func TestOutlookProfileRequiresExplicitSecureConfiguration(t *testing.T) {
 			t.Fatal("incomplete profile configuration accepted")
 		}
 	}
+	jmap := valid
+	jmap.ZimbraOrigin = ""
+	jmap.JMAPSessionURL = "https://backend.invalid/jmap/"
+	jmap.CardDAVURL = "https://backend.invalid/.well-known/carddav"
+	jmap.CalDAVURL = "https://backend.invalid/.well-known/caldav"
+	jmap.StorePath = "store.db"
+	jmap.MAPISessionSpike, jmap.MAPIStoreSpike, jmap.MAPIPersistentReplica = true, true, true
+	if err := jmap.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	jmap.MAPIPublicZimbraFolder = "backend-specific"
+	if jmap.Validate() == nil {
+		t.Fatal("Zimbra public store accepted with a JMAP backend")
+	}
 }
 
 func TestRunStopsOnCancellation(t *testing.T) {

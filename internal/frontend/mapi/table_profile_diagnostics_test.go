@@ -21,8 +21,8 @@ func TestTableProfileParserDiagnosticAndAtomicPrefix(t *testing.T) {
 		{tableQueryWire(2, 0x85, 0, 10), []string{"query_rows:flags", "query_rows:no_advance", "query_rows:reserved_flags"}, nil},
 		{tableQueryWire(2, 0, 1, 0), []string{"query_rows:zero_count"}, nil},
 		{tableColumnsWire(2), []string{"set_columns:column_count"}, nil},
-		{tableColumnsWire(2, 0x30013003), []string{"set_columns:column_type"}, []string{"0x30013003"}},
-		{tableColumnsWire(2, 0x80013003), []string{"set_columns:column_type"}, nil},
+		{tableColumnsWire(2, 0x3001300b), []string{"set_columns:column_type", "set_columns:type:multi_value_instance"}, []string{"0x3001300b"}},
+		{tableColumnsWire(2, 0x8001300b), []string{"set_columns:column_type", "set_columns:type:multi_value_instance"}, nil},
 	}
 	flags := tableColumnsWire(2, 0x3001001f)
 	flags[3] = 0x81
@@ -57,14 +57,14 @@ func TestTableProfileParserDiagnosticAndAtomicPrefix(t *testing.T) {
 			if !enabled && (len(tags.Tags) != 0 || tags.HighIDs != 0 || tags.ReservedIDs != 0) {
 				t.Fatal("off captured tags")
 			}
-			if enabled && binary.LittleEndian.Uint32(item.wire[len(item.wire)-4:]) == 0x80013003 && tags.HighIDs != 1 {
+			if enabled && binary.LittleEndian.Uint32(item.wire[len(item.wire)-4:]) == 0x8001300b && tags.HighIDs != 1 {
 				t.Fatal("high ID not counted")
 			}
 			if _, code := f.state.mailbox.object(f.handles[1], 4); code != 0 || box.sourceCalls != 0 {
 				t.Fatal("failed batch executed prefix")
 			}
 			text := fmt.Sprintf("%v %#v %v %#v", c.execution, c.execution, c.properties, c.properties)
-			if strings.Contains(text, "30013003") || strings.Contains(text, "80013003") {
+			if strings.Contains(text, "3001300b") || strings.Contains(text, "8001300b") {
 				t.Fatal("default formatter leaks tag")
 			}
 		}
@@ -83,7 +83,7 @@ func TestTableProfileRequiresCompleteReachableParserRequest(t *testing.T) {
 	f.transport.EnableContentsTableSpike()
 	f.transport.EnableUnknownPropertyTrace()
 	f.transport.EnableSynchronizationOptionsTrace()
-	request := tableColumnsWire(2, 0x12343003)
+	request := tableColumnsWire(2, 0x1234300b)
 	for n := 1; n < len(request); n++ {
 		_, c := f.execute(request[:n], 65535)
 		if !reflect.DeepEqual(c.execution.TableProfiles(), []string{"none"}) || len(c.properties.UnknownProperties().Tags) != 0 {
@@ -176,7 +176,7 @@ func TestTableProfileSharedBudgetAndBindingProvenance(t *testing.T) {
 
 func TestTableProfileAssociatedAndHierarchyClassification(t *testing.T) {
 	f, _, table, _ := tableFilterFixture(t, 0x10)
-	restriction, _ := parseContentsRestriction(rejectedBindingFilter(t))
+	restriction, _ := parseContentsRestriction(filterWire(t, "08 02010080"))
 	for _, associated := range []bool{false, true} {
 		for _, hierarchy := range []bool{false, true} {
 			table.associated, table.hierarchy = associated, hierarchy

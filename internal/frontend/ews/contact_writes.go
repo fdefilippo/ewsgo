@@ -6,7 +6,9 @@ package ews
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
+	"time"
 
 	"ewsgo/internal/core"
 )
@@ -15,7 +17,8 @@ func contactWriteField(uri node) (core.ContactField, string, string, error) {
 	name := uri.attr("FieldURI")
 	if isElement(uri, types, "FieldURI") && len(uri.Children) == 0 {
 		switch field := contactFields[name]; field {
-		case "", "FileAs", "LastModifiedTime":
+		case "", "FileAs", "LastModifiedTime", "ReminderIsSet", "ReminderMinutesBeforeStart", "Sensitivity",
+			"EmailAddresses", "PhoneNumbers", "PhysicalAddresses":
 		default:
 			return core.ContactField(field), field, "", nil
 		}
@@ -41,27 +44,26 @@ func contactWriteField(uri node) (core.ContactField, string, string, error) {
 	return "", "", "", core.ErrUnsupported
 }
 
-func validContactIndex(field, key string) bool {
+var contactAddressParts = []string{"Street", "City", "State", "CountryOrRegion", "PostalCode"}
+
+func contactCollectionEntries(field string) []string {
 	switch field {
 	case "EmailAddresses":
-		return key == "EmailAddress1" || key == "EmailAddress2" || key == "EmailAddress3"
+		return []string{"EmailAddress1", "EmailAddress2", "EmailAddress3"}
 	case "PhoneNumbers":
-		switch key {
-		case "BusinessPhone", "BusinessPhone2", "HomePhone", "HomePhone2", "MobilePhone", "BusinessFax", "HomeFax", "OtherTelephone":
-			return true
-		}
+		return []string{"BusinessPhone", "BusinessPhone2", "HomePhone", "HomePhone2", "MobilePhone", "BusinessFax", "HomeFax", "OtherTelephone"}
 	case "PhysicalAddresses":
-		return key == "Business" || key == "Home" || key == "Other"
+		return []string{"Business", "Home", "Other"}
 	}
-	return false
+	return nil
+}
+
+func validContactIndex(field, key string) bool {
+	return slices.Contains(contactCollectionEntries(field), key)
 }
 
 func validContactAddressField(name string) bool {
-	switch name {
-	case "Street", "City", "State", "CountryOrRegion", "PostalCode":
-		return true
-	}
-	return false
+	return slices.Contains(contactAddressParts, name)
 }
 
 func parseContactWrite(item node) (core.ContactPatch, error) {
@@ -76,7 +78,16 @@ func parseContactWrite(item node) (core.ContactPatch, error) {
 		if field == "Body" && value.attr("BodyType") != "Text" {
 			return core.ErrUnsupported
 		}
-		patch[field] = value.Text
+		text := value.Text
+		if field == "Birthday" {
+			date, err := time.Parse(time.RFC3339Nano, text)
+			if err != nil || date.Year() < 1 || date.Hour() != 0 || date.Minute() != 0 ||
+				date.Second() != 0 || date.Nanosecond() != 0 {
+				return core.ErrInvalid
+			}
+			text = date.Format(time.DateOnly)
+		}
+		patch[field] = text
 		return nil
 	}
 	seen := make(map[string]bool, len(item.Children))
@@ -201,6 +212,13 @@ func contactUpdates(updates node) (core.ContactPatch, error) {
 			return nil, core.ErrInvalid
 		}
 		uri := update.Children[0]
+		if container, ok := strings.CutPrefix(uri.attr("FieldURI"), "contacts:"); ok &&
+			isElement(uri, types, "FieldURI") && len(uri.Children) == 0 && contactCollectionEntries(container) != nil {
+			if err := applyContactCollectionUpdate(patch, update, container); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		key, container, index, err := contactWriteField(uri)
 		if err != nil {
 			return nil, err
@@ -243,6 +261,52 @@ func contactUpdates(updates node) (core.ContactPatch, error) {
 		}
 	}
 	return patch, nil
+}
+
+func applyContactCollectionUpdate(patch core.ContactPatch, update node, container string) error {
+	replacement := make(core.ContactPatch)
+	switch update.XMLName.Local {
+	case "SetItemField":
+		if len(update.Children) != 2 {
+			return core.ErrInvalid
+		}
+		card := update.Children[1]
+		if !isElement(card, types, "Contact") || len(card.Children) != 1 ||
+			!isElement(card.Children[0], types, container) {
+			return core.ErrInvalid
+		}
+		if len(card.Children[0].Children) != 0 {
+			var err error
+			replacement, err = parseContactWrite(card)
+			if err != nil {
+				return err
+			}
+		}
+	case "DeleteItemField":
+		if len(update.Children) != 1 {
+			return core.ErrInvalid
+		}
+	default:
+		return core.ErrUnsupported
+	}
+	for _, entry := range contactCollectionEntries(container) {
+		if container == "PhysicalAddresses" {
+			for _, part := range contactAddressParts {
+				key := core.ContactField(entry + part)
+				if _, duplicate := patch[key]; duplicate {
+					return core.ErrInvalid
+				}
+				patch[key] = replacement[key]
+			}
+			continue
+		}
+		key := core.ContactField(entry)
+		if _, duplicate := patch[key]; duplicate {
+			return core.ErrInvalid
+		}
+		patch[key] = replacement[key]
+	}
+	return nil
 }
 
 func (h *Handler) readContactForWrite(ctx context.Context, s core.Session, ref reference, key string, overwrite bool) (core.Contact, error) {

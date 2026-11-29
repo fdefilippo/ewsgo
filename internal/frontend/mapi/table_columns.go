@@ -13,6 +13,7 @@ func (t *contentsTable) queryColumnsAll(ctx context.Context, names *namedPropert
 	switch {
 	case t.hierarchy:
 		fixed = []uint32{0x67480014, 0x67490014, folderEntryIDTag, parentFolderEntryIDTag,
+			recordKeyTag, storeRecordKeyTag,
 			0x3001001f, 0x66380003, 0x360a000b, 0x65e00102, 0x65e20102, 0x30080040, 0x36010003}
 	case t.inboxRules:
 		fixed = []uint32{ruleID, ruleSequence, ruleState, ruleName, ruleProvider, ruleCondition, ruleActions, ruleUserFlags, ruleLevel, ruleProviderData}

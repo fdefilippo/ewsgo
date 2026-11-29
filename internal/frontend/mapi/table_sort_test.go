@@ -105,7 +105,7 @@ func TestTableSortRowsCursorReplacementAndRelease(t *testing.T) {
 		t.Fatal("fixture was not unsorted")
 	}
 	baseline := store.allocator.contents.used
-	sortWire := tableSortWire(2, 1, 0, 0, tableSortKey{0x30070040, 0}, tableSortKey{0x0037001e, 0}, tableSortKey{0x0e060040, 1})
+	sortWire := tableSortWire(2, 1, 0, 0, tableSortKey{0x300b0102, 0}, tableSortKey{0x30070040, 0}, tableSortKey{0x0037001e, 0}, tableSortKey{0x0e060040, 1})
 	requireSortSuccess(t, f, sortWire)
 	for _, row := range table.rows {
 		if _, ok := row[fixedContentsProperty(0x30070040)]; ok {
@@ -246,6 +246,7 @@ func TestTableSortAssociatedRowsAndDiagnostic(t *testing.T) {
 	f, box := newContentsDownloadFixture(t)
 	f.transport.EnableContentsTableSpike()
 	f.transport.EnableSynchronizationOptionsTrace()
+	f.transport.EnableUnknownPropertyTrace()
 	object, _ := f.state.mailbox.object(f.handles[1], 4)
 	store := object.binding.store
 	a, b := faiTestRecord(store, f.fids[Inbox], 1), faiTestRecord(store, f.fids[Inbox], 2)
@@ -259,9 +260,31 @@ func TestTableSortAssociatedRowsAndDiagnostic(t *testing.T) {
 	if !bytes.Equal(out, []byte{0x13, 2, 0, 0, 0, 0, 0}) || !reflect.DeepEqual(operations, []string{"sort_table"}) || firstError != "none" {
 		t.Fatal("sort completion diagnostic lost operation beyond bit 31")
 	}
+	ids, code := store.named.ids(context.Background(), []propertyName{{Set: [16]byte{1}, LID: 42}}, true)
+	if code != 0 || len(ids) != 1 || ids[0] < 0x8001 {
+		t.Fatal("fixture property registration failed")
+	}
+	// The optional named integer is absent on both rows. The fixed
+	// secondary key determines the order.
+	named := uint32(ids[0])<<16 | 3
+	requireSortSuccess(t, f, tableSortWire(2, 0, 0, 0, tableSortKey{0x300b0102, 0}, tableSortKey{named, 0}, tableSortKey{0x70070003, 1}))
+	for _, invalid := range []struct {
+		tag   uint32
+		label string
+	}{
+		{0xfff00003, "sort_table:associated:unregistered_named_key"},
+		{named&0xffff0000 | 0x101f, "sort_table:associated:registered_named_key"},
+	} {
+		out, diagnostics := f.run(tableSortWire(2, 0, 0, 0, tableSortKey{invalid.tag, 0}))
+		want := []string{"sort_table:associated:binding", invalid.label}
+		unknown := diagnostics.properties.UnknownProperties()
+		if !bytes.Equal(out, ropError(0x13, 2, NotSupported)) || !reflect.DeepEqual(diagnostics.execution.TableProfiles(), want) || len(unknown.Tags) != 0 {
+			t.Fatal("invalid sort key accepted or missing diagnostic")
+		}
+	}
 	out, _ = f.run(tableQueryWire(2, 0, 1, 9))
 	rows := decodeTableRows(t, out, []uint32{0x70070003})
-	if len(rows) != 2 || rows[0][0] != uint32(0xfffffffe) || rows[1][0] != uint32(9) || box.sourceCalls != 0 {
+	if len(rows) != 2 || rows[0][0] != uint32(9) || rows[1][0] != uint32(0xfffffffe) || box.sourceCalls != 0 {
 		t.Fatal("associated signed sort failed or read native mail")
 	}
 	f.run([]byte{1, 4, 2})
@@ -274,5 +297,49 @@ func TestTableSortAssociatedRowsAndDiagnostic(t *testing.T) {
 	out, _ = pf.run(tableSortWire(2, 0, 0, 0))
 	if !bytes.Equal(out, ropError(0x13, 2, NotSupported)) {
 		t.Fatal("permission sorting falsely advertised")
+	}
+}
+
+func TestTableSortCalendarSearchKey(t *testing.T) {
+	f, cal := newCalendarFixture(t)
+	f.transport.EnableContentsDownloadSpike()
+	f.transport.EnableContentsTableSpike()
+	t.Cleanup(f.state.mailbox.close)
+	f.handles = append(f.handles, 0xffffffff, 0xffffffff)
+	start := time.Date(2027, time.March, 29, 9, 0, 0, 0, time.UTC)
+	item := core.Appointment{
+		Identity: core.Object{ID: "appointment:42", Parent: cal.calendar.ID, Kind: core.AppointmentItem, Revision: 7,
+			Properties: core.Properties{core.IsRead: core.Bool(true), core.MetadataRevision: core.Integer(7),
+				core.ContentRevision: core.Integer(7), core.LastModifiedAt: core.Timestamp(start)}},
+		UID: "fixture@example.test", Subject: "Fixture", Start: start, End: start.Add(time.Hour), Participation: core.AppointmentPersonal,
+	}
+	f.session = &testSession{box: &appointmentImportMailbox{calendarMailbox: cal, item: item}}
+	fid := binary.LittleEndian.Uint64(faiRunOK(t, f, conversionOperation(0x44, calendarEntry(t, f)[22:]))[6:])
+	faiRunOK(t, f, folderOperation(fid, 4, 0, 1))
+	faiRunOK(t, f, []byte{0x05, 4, 1, 2, 0})
+	tags := []uint32{appointmentSearchKeyTag, 0x674a0014}
+	faiRunOK(t, f, tableColumnsWire(2, tags...))
+	requireSortSuccess(t, f, tableSortWire(2, 0, 0, 0, tableSortKey{appointmentSearchKeyTag, 0}))
+	rows := decodeTableRows(t, faiRunOK(t, f, tableQueryWire(2, 0, 1, 1)), tags)
+	if len(rows) != 1 {
+		t.Fatal("calendar row missing")
+	}
+	key, ok := rows[0][0].([]byte)
+	if !ok || len(key) != 32 {
+		t.Fatal("calendar search key missing")
+	}
+	faiRunOK(t, f, openMessageOperation(4, 1, 3, fid, rows[0][1].(uint64), 0x0fff, 0))
+	want := append([]byte{0, 32, 0}, key...)
+	if props := faiRunOK(t, f, folderPropertiesOperation(4, 3, 1, appointmentSearchKeyTag)); !bytes.Equal(props[6:], want) {
+		t.Fatal("opened appointment and table disagree on the search key")
+	}
+	property := core.Key{ID: appointmentSearchKeyTag >> 16}
+	item.Subject, item.Identity.Revision = "Edited or copied", 8
+	if updated := mapAppointmentProperties(item)[property].(core.Binary); !bytes.Equal(updated, key) {
+		t.Fatal("the same appointment UID changed its search key")
+	}
+	item.UID = "different@example.test"
+	if other := mapAppointmentProperties(item)[property].(core.Binary); bytes.Equal(other, key) {
+		t.Fatal("distinct appointment UIDs share a search key")
 	}
 }

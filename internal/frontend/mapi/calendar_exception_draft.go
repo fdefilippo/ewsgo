@@ -155,13 +155,17 @@ func readCalendarExceptionProperties(ctx context.Context, session core.Session, 
 	if err := a.authorize(ctx, session); err != nil {
 		return ropError(op.ID, op.Input, attachmentError(err))
 	}
+	return readCalendarExceptionValues(object, op, diagnostic, a.calendar.message)
+}
+
+func readCalendarExceptionValues(object serverObject, op Operation, diagnostic *StorePropertyDiagnostic, properties contentsValues) []byte {
 	if op.ID != 0x07 { // RopGetPropertiesSpecific.
 		return ropError(op.ID, op.Input, NotSupported)
 	}
 	request := *op.Properties
 	values := make([]folderPropertyValue, len(request.tags))
 	for i, tag := range request.tags {
-		v, ok := openedMeetingProperty(a.calendar.message, tag, &object.binding.store.named, request, object.message.codePage)
+		v, ok := openedMeetingProperty(properties, tag, &object.binding.store.named, request, object.message.codePage)
 		if !ok {
 			v = folderPropertyValue{kind: 0x000a, code: PropertyNotFound}
 		}

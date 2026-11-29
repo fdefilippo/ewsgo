@@ -13,41 +13,129 @@ import (
 // ExecutionDiagnostic retains only closed labels and bounded counters. It
 // never retains response bytes, identities, handles, lengths or stream data.
 type ExecutionDiagnostic struct {
-	enabled               bool
-	stage                 uint8
-	ops                   [len(executionOperations)]bool
-	firstErrorOp          uint8
-	firstErrorKind        uint8
-	buffers               uint32
-	bufferCalls           uint16
-	contentsCompletions   uint16
-	contentsFailureStages uint16
-	contentsBudgetFailure bool
-	rejectedTable         rejectedTableFlags
-	tableProfiles         uint32
-	folderOpenProfiles    uint32
-	notificationFlags     uint16
-	notificationScopes    uint8
-	notificationEmitted   uint16
-	tableNotification     tableNotificationKind
-	recoverableTable      recoverableTableDiagnostic
-	attachmentTable       tableQueryDiagnostic
-	searchFlags           uint32
-	searchScopes          uint8
-	searchRejections      uint8
-	searchRestriction     contentsRestrictionRejection
-	searchRestrictionType contentsRestrictionTypeRejection
-	searchBinding         searchBindingRejection
-	searchBindingType     string
-	createMessageModes    uint8
-	createMessageFolders  uint8
-	submissionRequests    uint16
-	deleteMessageOptions  uint8
-	openStreamProperties  uint8
-	openStreamObjects     uint8
-	mailTableIdentity     uint8
-	malformedROP          malformedOperation
-	hierarchyImportTags   unknownPropertyTrace
+	enabled                   bool
+	stage                     uint8
+	ops                       [len(executionOperations)]bool
+	firstErrorOp              uint8
+	firstErrorKind            uint8
+	buffers                   uint32
+	bufferCalls               uint16
+	contentsCompletions       uint16
+	contentsFailureStages     uint16
+	contentsBudgetFailure     bool
+	rejectedTable             rejectedTableFlags
+	tableProfiles             uint32
+	tableRestrictionRejection contentsRestrictionRejection
+	tableRestrictionType      contentsRestrictionTypeRejection
+	tableColumnType           string
+	folderOpenProfiles        uint32
+	notificationFlags         uint16
+	notificationScopes        uint8
+	notificationEmitted       uint16
+	tableNotification         tableNotificationKind
+	recoverableTable          recoverableTableDiagnostic
+	attachmentTable           tableQueryDiagnostic
+	calendarTable             tableQueryDiagnostic
+	calendarOpened            bool
+	calendarOpenRows          uint32
+	searchFlags               uint32
+	searchScopes              uint8
+	searchRejections          uint8
+	searchRestriction         contentsRestrictionRejection
+	searchRestrictionType     contentsRestrictionTypeRejection
+	searchBinding             searchBindingRejection
+	searchBindingType         string
+	createMessageModes        uint8
+	createMessageFolders      uint8
+	submissionRequests        uint16
+	deleteMessageOptions      uint8
+	openStreamProperties      uint8
+	openStreamObjects         uint8
+	mailTableIdentity         uint8
+	malformedROP              malformedOperation
+	hierarchyImportTags       unknownPropertyTrace
+	copyProperties            string
+	copyTags                  unknownPropertyTrace
+	messageStatusTarget       string
+	calendarMessageOpen       string
+}
+
+// CalendarMessageOpen reports the requested Calendar access mode and its outcome.
+func (d ExecutionDiagnostic) CalendarMessageOpen() string { return d.calendarMessageOpen }
+
+func (d *ExecutionDiagnostic) recordCalendarMessageOpen(objects *mailboxObjects, op Operation, handles []uint32, code uint32) {
+	if !d.enabled || d.calendarMessageOpen != "" {
+		return
+	}
+	input, err := objects.lookup(handles[op.Input], op.Logon)
+	if err != 0 || input.binding.store == nil {
+		return
+	}
+	store := input.binding.store
+	store.mu.Lock()
+	key := store.byMID[op.OpenMessage.mid]
+	store.mu.Unlock()
+	if key.special != core.CalendarFolder {
+		return
+	}
+	mode := [...]string{"read_only", "modify", "reserved", "best_access"}[op.OpenMessage.mode&3]
+	result := "rejected"
+	if code == 0 {
+		result = "read_only"
+		opened, err := objects.lookup(handles[op.Output], op.Logon)
+		if err == 0 && opened.message != nil && opened.message.appointmentDraft != nil && !opened.message.appointmentDraft.readOnly {
+			result = "writable"
+		}
+	}
+	d.calendarMessageOpen = mode + ":" + result
+}
+
+// MessageStatusTarget reports the first status request's mapped object class.
+func (d ExecutionDiagnostic) MessageStatusTarget() string { return d.messageStatusTarget }
+
+func (d *ExecutionDiagnostic) recordMessageStatus(objects *mailboxObjects, op Operation, handles []uint32) {
+	if !d.enabled || d.messageStatusTarget != "" {
+		return
+	}
+	object, code := objects.object(handles[op.Input], op.Logon)
+	if code != 0 || object.binding.store == nil {
+		d.messageStatusTarget = "invalid_handle"
+		return
+	}
+	store := object.binding.store
+	store.mu.Lock()
+	key, known := store.byMID[op.MessageStatusMID]
+	store.mu.Unlock()
+	switch {
+	case !known:
+		d.messageStatusTarget = "unknown"
+	case key.associated:
+		d.messageStatusTarget = "associated"
+	case key.special == core.CalendarFolder:
+		d.messageStatusTarget = "calendar"
+	case key.special == 0:
+		d.messageStatusTarget = "mail"
+	default:
+		d.messageStatusTarget = "other_special"
+	}
+}
+
+// CopyPropertiesProfile reports the first attempted copy's technical scope.
+func (d ExecutionDiagnostic) CopyPropertiesProfile() (string, UnknownPropertyDiagnostic) {
+	return d.copyProperties, d.copyTags.fields()
+}
+
+func (d *ExecutionDiagnostic) recordCopyProperties(objects *mailboxObjects, op Operation, handles []uint32) {
+	if !d.enabled || d.copyProperties != "" || op.ID != ropCopyProperties {
+		return
+	}
+	source, _ := objects.lookup(handles[op.Input], op.Logon)
+	target, _ := objects.lookup(handles[op.CopyMessageTo.destination], op.Logon)
+	d.copyProperties = messageHandleClass(source.message) + ">" + messageHandleClass(target.message)
+	d.copyTags.enabled = true
+	for _, tag := range op.CopyMessageTo.included {
+		d.copyTags.record(tag)
+	}
 }
 
 // HierarchyImportProperties reports technical tags from refused hierarchy uploads.
@@ -103,6 +191,8 @@ func (d *ExecutionDiagnostic) recordOpenStream(objects *mailboxObjects, op Opera
 		property = 3
 	case attachDataBinary:
 		property = 4
+	case 0x0e6a001f: // PidTagSecurityDescriptorAsXml.
+		property = 6
 	}
 	d.openStreamProperties |= 1 << property
 	object, code := objects.lookup(handles[op.Input], op.Logon)
@@ -126,7 +216,7 @@ func (d *ExecutionDiagnostic) recordOpenStream(objects *mailboxObjects, op Opera
 
 // OpenStreamProfile returns only closed classifications for an Execute batch.
 func (d ExecutionDiagnostic) OpenStreamProfile() (properties, objects []string) {
-	for i, label := range [...]string{"plain_string8", "plain_unicode", "html", "rtf", "attachment_data", "other"} {
+	for i, label := range [...]string{"plain_string8", "plain_unicode", "html", "rtf", "attachment_data", "other", "security_descriptor_xml"} {
 		if d.openStreamProperties&(1<<i) != 0 {
 			properties = append(properties, label)
 		}

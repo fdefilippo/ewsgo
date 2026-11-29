@@ -23,6 +23,8 @@ var appointmentFields = map[string]string{
 	"calendar:IsMeeting":  "IsMeeting", "calendar:Organizer": "Organizer",
 	"calendar:RequiredAttendees": "RequiredAttendees", "calendar:OptionalAttendees": "OptionalAttendees",
 	"calendar:MyResponseType": "MyResponseType", "calendar:IsResponseRequested": "IsResponseRequested",
+	"calendar:StartTimeZone": "StartTimeZone", "calendar:EndTimeZone": "EndTimeZone",
+	"calendar:AllowNewTimeProposal": "AllowNewTimeProposal",
 }
 
 func (s responseShape) appointmentOnly() bool {
@@ -73,6 +75,16 @@ func (h *Handler) calendarFolder(ctx context.Context, s core.Session, ref node) 
 			}
 			return core.Object{}, core.ErrNotFound
 		}
+		if _, ok := box.(core.GroupwareSync); ok {
+			folder, err := box.Get(ctx, id)
+			if err != nil {
+				return core.Object{}, err
+			}
+			if folder.Kind != core.Folder || folder.Properties[core.GroupwareFolderClass] != core.Text("IPF.Appointment") {
+				return core.Object{}, core.ErrNotFound
+			}
+			return folder, nil
+		}
 	}
 	folder, err := folders.SpecialFolder(ctx, core.CalendarFolder)
 	if err != nil {
@@ -86,7 +98,7 @@ func (h *Handler) calendarFolder(ctx context.Context, s core.Session, ref node) 
 
 func (h *Handler) findAppointments(ctx context.Context, op node, s core.Session, shape responseShape) []node {
 	const operation = "FindItem"
-	if op.attr("Traversal") != "Shallow" || !shape.acceptsAppointment() || shape.extra["Body"] {
+	if op.attr("Traversal") != "Shallow" || !shape.acceptsAppointment() {
 		return syncError(operation, core.ErrUnsupported)
 	}
 	seen := make(map[string]bool, len(op.Children))
@@ -97,15 +109,35 @@ func (h *Handler) findAppointments(ctx context.Context, op node, s core.Session,
 		}
 		seen[name] = true
 		switch name {
-		case "ItemShape", "CalendarView", "ParentFolderIds":
+		case "ItemShape", "CalendarView", "IndexedPageItemView", "ParentFolderIds":
 		default:
 			return syncError(operation, core.ErrUnsupported)
 		}
 	}
 	view := op.child(messages, "CalendarView")
+	page := op.child(messages, "IndexedPageItemView")
 	parents := op.child(messages, "ParentFolderIds")
-	if view == nil || len(view.Children) != 0 || parents == nil || len(parents.Children) != 1 {
+	if parents == nil || len(parents.Children) != 1 || (view != nil && (len(view.Children) != 0 || page != nil)) {
 		return syncError(operation, core.ErrInvalid)
+	}
+	folder, err := h.calendarFolder(ctx, s, parents.Children[0])
+	if err != nil {
+		return []node{writeFailure(operation, err, "ErrorFolderNotFound")}
+	}
+	if view == nil {
+		reader, ok := s.Mailbox().(core.AppointmentContentsReader)
+		if !ok {
+			return syncError(operation, core.ErrUnsupported)
+		}
+		offset, limit, err := groupwarePage(page)
+		if err != nil {
+			return syncError(operation, err)
+		}
+		items, err := reader.ListAppointments(ctx, folder.ID)
+		if err != nil {
+			return []node{writeFailure(operation, err, "ErrorFolderNotFound")}
+		}
+		return h.appointmentPage(s.Identity().Scope, folder.ID, items, shape, offset, limit, false)
 	}
 	from, startErr := time.Parse(time.RFC3339Nano, view.attr("StartDate"))
 	to, endErr := time.Parse(time.RFC3339Nano, view.attr("EndDate"))
@@ -126,32 +158,41 @@ func (h *Handler) findAppointments(ctx context.Context, op node, s core.Session,
 		}
 		limit = int(min(value, uint64(limit)))
 	}
-	folder, err := h.calendarFolder(ctx, s, parents.Children[0])
-	if err != nil {
-		return []node{writeFailure(operation, err, "ErrorFolderNotFound")}
-	}
 	reader := s.Mailbox().(core.AppointmentReader)
 	items, err := reader.CalendarView(ctx, folder.ID, from, to)
 	if err != nil {
 		return []node{writeFailure(operation, err, "ErrorFolderNotFound")}
 	}
+	return h.appointmentPage(s.Identity().Scope, folder.ID, items, shape, 0, limit, true)
+}
+
+func (h *Handler) appointmentPage(scope core.Scope, folder core.ID, items []core.Appointment, shape responseShape, offset, limit int, expanded bool) []node {
+	const operation = "FindItem"
 	slices.SortFunc(items, func(a, b core.Appointment) int {
 		if when := a.Start.Compare(b.Start); when != 0 {
 			return when
 		}
 		return strings.Compare(string(a.Identity.ID), string(b.Identity.ID))
 	})
-	count := min(limit, len(items))
-	rendered := make([]node, 0, count)
-	scope := s.Identity().Scope
-	for _, item := range items[:count] {
-		if item.Identity.Kind != core.AppointmentItem || item.Identity.Parent != folder.ID || item.Type > core.AppointmentException {
+	start := min(offset, len(items))
+	end := min(start+limit, len(items))
+	rendered := make([]node, 0, end-start)
+	for _, item := range items[start:end] {
+		validType := item.Type <= core.AppointmentException
+		if !expanded {
+			validType = item.Type == core.AppointmentSingle || item.Type == core.AppointmentMaster
+		}
+		if item.Identity.Kind != core.AppointmentItem || item.Identity.Parent != folder || !validType {
 			return []node{failure(operation, "ErrorInternalServerError")}
 		}
+		item.Body = findItemBody(item.Body)
 		rendered = append(rendered, shape.apply(h.appointment(scope, item)))
 	}
 	root := el(messages, "RootFolder", "", el(types, "Items", "", rendered...))
-	root = at(at(root, "TotalItemsInView", strconv.Itoa(len(items))), "IncludesLastItemInRange", strconv.FormatBool(len(rendered) == len(items)))
+	if !expanded {
+		root = at(root, "IndexedPagingOffset", strconv.Itoa(end))
+	}
+	root = at(at(root, "TotalItemsInView", strconv.Itoa(len(items))), "IncludesLastItemInRange", strconv.FormatBool(end == len(items)))
 	return []node{success(operation, root)}
 }
 
@@ -248,6 +289,10 @@ func (h *Handler) appointment(scope core.Scope, appointment core.Appointment) no
 	}
 	if appointment.Recurrence != nil {
 		children = append(children, appointmentRecurrence(*appointment.Recurrence))
+	}
+	if appointment.TimeZone != "" {
+		children = append(children, at(el(types, "StartTimeZone", ""), "Id", appointment.TimeZone),
+			at(el(types, "EndTimeZone", ""), "Id", appointment.TimeZone))
 	}
 	return el(types, "CalendarItem", "", children...)
 }

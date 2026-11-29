@@ -126,6 +126,9 @@ func (s *ramStore) observeMailMessageSet(ctx context.Context, session core.Sessi
 		if folder == "" {
 			return nil, nil
 		} // Genuine EWSGo service/RAM normal namespace.
+		if err := s.recoverDraftReplacements(ctx, box, folder); err != nil {
+			return nil, err
+		}
 		reader, canReadMIME := box.(core.MailMessageMIMEReader)
 		if index, ok := box.(core.MailContentIndexer); allowIndex && ok && !outbox && !s.needsCompleteMailObjects(anchor, folder, canReadMIME) {
 			view, err := index.ReadMailContentIndex(ctx, folder)
@@ -391,10 +394,15 @@ func scopedMessageNodes(objects []core.Object, parent core.ID, associated bool, 
 			return nil, core.ErrInvalid
 		}
 		stamp, ok := o.Properties[core.LastModifiedAt].(core.Timestamp)
-		if !ok {
+		modified := time.Time(stamp).UTC()
+		if !ok && o.Properties[core.LastModifiedAt] == nil && !associated && special == 0 &&
+			o.Properties[core.VersionedMIME] == core.Bool(true) {
+			// Some adapters expose a content version without a native modification
+			// date. Record when this projection first observes the version.
+			modified = time.Now().UTC()
+		} else if !ok {
 			return nil, core.ErrInvalid
 		}
-		modified := time.Time(stamp).UTC()
 		if modified.Year() < 1601 || modified.Year() > 9999 {
 			return nil, core.ErrInvalid
 		}

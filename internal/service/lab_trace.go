@@ -129,6 +129,9 @@ func detailedLaboratoryTraceAtLevel(logger *slog.Logger, next http.Handler, leve
 			}
 			attributes = append(attributes, "store_property_unknown_tags", tags,
 				"store_property_unknown_tag_overflow", counts[0], "store_property_unknown_high_ids", counts[1], "store_property_unknown_reserved_ids", counts[2])
+			if response.storeSenderRead != "" {
+				attributes = append(attributes, "store_sender_read", response.storeSenderRead)
+			}
 		}
 		if setPropertyTrace {
 			inspection, count, tag := response.setProperty.Fields()
@@ -165,6 +168,16 @@ func detailedLaboratoryTraceAtLevel(logger *slog.Logger, next http.Handler, leve
 			}
 			if folders := response.execution.CreateMessageFolders(); len(folders) != 0 {
 				attributes = append(attributes, "store_create_message_folders", folders)
+			}
+			if route, properties := response.execution.CopyPropertiesProfile(); route != "" {
+				attributes = append(attributes, "store_copy_properties_route", route, "store_copy_properties_tags", properties.Tags,
+					"store_copy_properties_high_ids", properties.HighIDs, "store_copy_properties_reserved_ids", properties.ReservedIDs)
+			}
+			if target := response.execution.MessageStatusTarget(); target != "" {
+				attributes = append(attributes, "store_message_status_target", target)
+			}
+			if access := response.execution.CalendarMessageOpen(); access != "" {
+				attributes = append(attributes, "store_calendar_message_open", access)
 			}
 			if requests := response.execution.SubmissionRequests(); len(requests) != 0 {
 				attributes = append(attributes, "store_submission_requests", requests)
@@ -216,6 +229,16 @@ func detailedLaboratoryTraceAtLevel(logger *slog.Logger, next http.Handler, leve
 						"store_attachment_column_overflow", requested.Overflow,
 						"store_attachment_high_columns", requested.HighIDs, "store_attachment_reserved_columns", requested.ReservedIDs)
 				}
+				calendarOpen, calendarQuery, calendarRequested, calendarMissing := response.execution.CalendarTable()
+				if calendarOpen != "" {
+					attributes = append(attributes, "store_calendar_open_rows", calendarOpen)
+				}
+				if calendarQuery != "" {
+					attributes = append(attributes, "store_calendar_query_rows", calendarQuery,
+						"store_calendar_columns", calendarRequested.Tags, "store_calendar_missing_columns", calendarMissing.Tags,
+						"store_calendar_column_overflow", calendarRequested.Overflow,
+						"store_calendar_high_columns", calendarRequested.HighIDs, "store_calendar_reserved_columns", calendarRequested.ReservedIDs)
+				}
 			}
 		}
 		if opts.createFolder {
@@ -228,6 +251,9 @@ func detailedLaboratoryTraceAtLevel(logger *slog.Logger, next http.Handler, leve
 		if opts.setList {
 			inspection, tags, visited, high, reserved := response.setList.Fields()
 			attributes = append(attributes, "store_set_list_inspection", inspection, "store_set_list_tags", tags, "store_set_list_visited", visited, "store_set_list_high_ids", high, "store_set_list_reserved_ids", reserved)
+			if target, fields := response.setList.MeetingFields(); target != "" {
+				attributes = append(attributes, "store_set_list_target", target, "store_set_list_meeting_fields", fields)
+			}
 		}
 		if opts.calendarReferenceSet {
 			outcomes, requests := response.calendarReferenceSet.Fields()
@@ -279,6 +305,7 @@ type labResponse struct {
 	nspiCodepage                             string
 	storeLogons, storeFolders, storeErrors   string
 	storePropertyNames, storePropertyObjects []string
+	storeSenderRead                          string
 	storePropertyCounts                      [5]string
 	unknownPropertyTrace                     bool
 	unknownPropertyTags                      []string
@@ -344,6 +371,7 @@ func (w *labResponse) RecordStoreProperties(d mapi.StorePropertyDiagnostic) {
 		snapshot := d.UnknownProperties()
 		w.unknownPropertyTags = snapshot.Tags
 		w.unknownPropertyCounts = [3]string{strconv.Itoa(snapshot.Overflow), strconv.Itoa(snapshot.HighIDs), strconv.Itoa(snapshot.ReservedIDs)}
+		w.storeSenderRead = d.SenderRead()
 	}
 }
 

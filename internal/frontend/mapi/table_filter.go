@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 
 	"ewsgo/internal/core"
 )
@@ -45,7 +46,9 @@ func parseTableRestriction(r *reader, id byte, q *tableRequest) error {
 		return ErrMalformed
 	}
 	var err error
-	q.restriction, err = parseContentsRestriction(raw)
+	q.restriction, err = parseRestriction(raw, nil, true)
+	errors.As(err, &q.rejection.restriction)
+	errors.As(err, &q.rejection.restrictionType)
 	return err
 }
 
@@ -58,12 +61,38 @@ func tableRestrictionSchema(table *contentsTable, p contentsProperty) bool {
 			return false
 		}
 		switch uint32(p.id)<<16 | uint32(p.kind) {
-		case folderHiddenTag, 0x67480014, 0x67490014, 0x3001001f, 0x66380003, 0x360a000b, 0x65e00102, 0x65e20102, 0x30080040, 0x3613001f, 0x36010003, 0x36020003, 0x36030003:
+		case folderHiddenTag, folderEntryIDTag, folderModifiedTag, 0x67480014, 0x67490014,
+			0x3001001f, 0x66380003, 0x360a000b, 0x65e00102, 0x65e20102, 0x3613001f, 0x36010003, 0x36020003, 0x36030003:
 			return true
 		}
 		return false
 	}
-	return tableSortSchema(table, p)
+	// PidTagProcessed is an optional client processing flag on meeting
+	// messages. Native server processing uses a separate named property.
+	if p == fixedContentsProperty(meetingProcessedTag) && table.attachmentMessage == nil && !table.inboxRules && table.flags&tableSoftDeletes == 0 {
+		return true
+	}
+	// Associated tables hold complete local FAI rows. A valid scalar
+	// property absent from a row can participate in a restriction there.
+	return table.associated || tableSortSchema(table, p)
+}
+
+func resolveTableRestrictionProperty(table *contentsTable, names *namedPropertyRegistry, tag uint32) (contentsProperty, error) {
+	p, err := resolveContentsIdentity(tag, names)
+	if err != nil {
+		return contentsProperty{}, err
+	}
+	// The parser accepts multivalued types only for Exist. Unlike search
+	// and ICS, contents tables can test for the presence of a projected
+	// property. A property the gateway does not expose has no value.
+	if contentsMultiValueType(p.kind) && !table.hierarchy && table.permissions == nil &&
+		table.attachmentMessage == nil && !table.inboxRules && table.flags&tableSoftDeletes == 0 {
+		return p, nil
+	}
+	if !contentsScalarType(p.kind) || !tableRestrictionSchema(table, p) {
+		return contentsProperty{}, core.ErrUnsupported
+	}
+	return p, nil
 }
 
 func bindTableRestriction(table *contentsTable, store *ramStore, n *contentsRestriction) (*contentsRestriction, error) {
@@ -71,7 +100,7 @@ func bindTableRestriction(table *contentsTable, store *ramStore, n *contentsRest
 		return nil, core.ErrUnsupported
 	}
 	return bindContentsRestriction(n, func(tag uint32) (contentsProperty, error) {
-		return resolveContentsProperty(tag, &store.named, func(p contentsProperty) bool { return tableRestrictionSchema(table, p) })
+		return resolveTableRestrictionProperty(table, &store.named, tag)
 	})
 }
 

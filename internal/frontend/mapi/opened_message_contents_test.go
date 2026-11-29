@@ -13,6 +13,123 @@ import (
 	"ewsgo/internal/core"
 )
 
+func TestOpenedMeetingSenderPropertiesThroughExecute(t *testing.T) {
+	f, base := newContentsDownloadFixture(t)
+	box := &openMessageFixtureMailbox{messageFixtureMailbox: base}
+	f.session = &testSession{box}
+	f.state.codePage = 1252
+
+	const address = "organizer@example.test"
+	properties := box.objects[0].Properties
+	properties[core.FromAddress] = core.Text(address)
+	properties[core.MeetingMessageType] = core.Integer(core.MeetingRequestMessage)
+	store := f.state.mailbox.objects[f.handles[0]].binding.store
+	fid := f.fids[Inbox]
+	snapshot, err := store.observeMailMessages(t.Context(), f.session, fid)
+	if err != nil || len(snapshot.messages) != 1 {
+		t.Fatal("fixture unavailable", err)
+	}
+	faiRunOK(t, f, openMessageOperation(4, 1, 2, fid, snapshot.messages[0].mid, 0x0fff, 0))
+
+	got := faiRunOK(t, f, folderPropertiesOperation(4, 2, 1,
+		senderNameTags[2], representingNameTags[2], senderNameTags[1], representingNameTags[1], 0x0e0b0102))
+	want := append(ropError(7, 2, 0), 1)
+	for _, value := range []string{address, address, "SMTP", "SMTP"} {
+		want = append(append(want, 0), contentsUnicode(value)...)
+	}
+	want = append32(append(want, 0x0a), PropertyNotFound)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("sender-only lookup returned %x, want %x", got, want)
+	}
+}
+
+func TestOpenedMeetingNamesAvailableWithoutCreate(t *testing.T) {
+	f, base := newContentsDownloadFixture(t)
+	box := &openMessageFixtureMailbox{messageFixtureMailbox: base}
+	f.session = &testSession{box}
+	store := f.state.mailbox.objects[f.handles[0]].binding.store
+	fid := f.fids[Inbox]
+	box.objects[0].Properties[core.MeetingMessageType] = core.Integer(core.MeetingRequestMessage)
+	box.objects[0].Properties[core.MeetingMessageUID] = core.Text("synthetic-invitation")
+	snapshot, err := store.observeMailMessages(t.Context(), f.session, fid)
+	if err != nil || len(snapshot.messages) != 1 {
+		t.Fatal("fixture unavailable", err)
+	}
+	fields := []propertyName{
+		calendarSearchNamed(appointmentResponse, 0x0003).property.name,
+		calendarSearchNamed(meetingType, 0x0003).property.name,
+		meetingMailCorrelationProperties[1].name,
+		{Set: [16]byte{1}, LID: 123},
+	}
+	lookup := func(slot byte) []uint16 {
+		got := faiRunOK(t, f, propertyIDsOperation(4, slot, 0, fields...))
+		return propertyResponseIDs(t, ROPBuffer{Operations: got})
+	}
+	if ids := lookup(0); !slices.Equal(ids, []uint16{0, 0, 0, 0}) {
+		t.Fatal("unexpected preexisting named mappings", ids)
+	}
+	faiRunOK(t, f, openMessageOperation(4, 1, 2, fid, snapshot.messages[0].mid, 0x0fff, 0))
+	ids := lookup(2)
+	if ids[0] < 0x8001 || ids[1] < 0x8001 || ids[2] < 0x8001 || ids[3] != 0 || !slices.Equal(ids, lookup(0)) {
+		t.Fatal("meeting names not discoverable in the mailbox registry", ids)
+	}
+	got := faiRunOK(t, f, folderPropertiesOperation(4, 2, 1, uint32(ids[0])<<16|3, uint32(ids[1])<<16|3))
+	want := append32(append32([]byte{0}, 5), 1)
+	if !bytes.Equal(got[6:], want) {
+		t.Fatal("discovered meeting properties are not readable", got[6:])
+	}
+}
+
+func TestOpenedMeetingAttachmentFlagsMatchAttachmentNumbers(t *testing.T) {
+	for _, file := range []bool{false, true} {
+		name := "only scheduling body"
+		if file {
+			name = "with file"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, base := newContentsDownloadFixture(t)
+			box := &attachmentFixtureMailbox{openMessageFixtureMailbox: &openMessageFixtureMailbox{messageFixtureMailbox: base}}
+			f.session = &testSession{box}
+			f.state.codePage = 1252
+			object := &box.objects[0]
+			disposition := ""
+			if file {
+				disposition = "Content-Disposition: attachment; filename=meeting.ics\r\n"
+			}
+			object.MIME = []byte("Subject: synthetic\r\nContent-Type: multipart/alternative; boundary=x\r\n\r\n" +
+				"--x\r\nContent-Type: text/plain\r\n\r\nInvitation\r\n" +
+				"--x\r\nContent-Type: text/calendar; method=REQUEST\r\n" + disposition +
+				"\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n--x--\r\n")
+			object.Properties[core.MeetingMessageType] = core.Integer(core.MeetingRequestMessage)
+			object.Properties[core.HasAttachments] = core.Bool(true)
+			object.Properties[core.IsRead] = core.Bool(true)
+			store := f.state.mailbox.objects[f.handles[0]].binding.store
+			fid := f.fids[Inbox]
+			snapshot, err := store.observeMailMessages(t.Context(), f.session, fid)
+			if err != nil || len(snapshot.messages) != 1 {
+				t.Fatal("fixture unavailable", err)
+			}
+			faiRunOK(t, f, openMessageOperation(4, 1, 2, fid, snapshot.messages[0].mid, 0x0fff, 0))
+
+			attachment, flags := byte(0), uint32(1)
+			wantIDs := append(ropError(0x52, 2, 0), 0, 0)
+			if file {
+				attachment, flags = 1, 0x11
+				wantIDs = append(ropError(0x52, 2, 0), 1, 0, 0, 0, 0, 0)
+			}
+			before := box.mimeReads
+			got := faiRunOK(t, f, folderPropertiesOperation(4, 2, 1, 0x0e1b000b, 0x0e070003))
+			want := append32(append(ropError(7, 2, 0), 0, attachment), flags)
+			if !bytes.Equal(got, want) || box.mimeReads != before+1 {
+				t.Fatalf("attachment flags returned %x, want %x, MIME reads %d", got, want, box.mimeReads-before)
+			}
+			if ids := faiRunOK(t, f, []byte{0x52, 4, 2}); !bytes.Equal(ids, wantIDs) {
+				t.Fatalf("attachment numbers returned %x, want %x", ids, wantIDs)
+			}
+		})
+	}
+}
+
 func TestOpenedMessageBodyThroughExecute(t *testing.T) {
 	f, base := newContentsDownloadFixture(t)
 	box := &attachmentFixtureMailbox{openMessageFixtureMailbox: &openMessageFixtureMailbox{messageFixtureMailbox: base}}

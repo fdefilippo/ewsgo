@@ -5,6 +5,7 @@ package ews
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,7 +15,8 @@ import (
 
 func (h *Handler) findFolders(ctx context.Context, op node, session core.Session, shape responseShape) []node {
 	const operation = "FindFolder"
-	if op.attr("Traversal") != "Shallow" {
+	deep := op.attr("Traversal") == "Deep"
+	if !deep && op.attr("Traversal") != "Shallow" {
 		return syncError(operation, core.ErrUnsupported)
 	}
 	seen := make(map[string]bool, len(op.Children))
@@ -64,12 +66,14 @@ func (h *Handler) findFolders(ctx context.Context, op node, session core.Session
 		if err != nil {
 			return syncError(operation, err)
 		}
-		for _, folder := range all {
-			if folder.Parent == parent.ID {
-				folders = append(folders, folder)
-			}
+		folders, err = foldersUnder(all, parent.ID, deep)
+		if err != nil {
+			return syncError(operation, err)
 		}
 	} else {
+		if deep {
+			return syncError(operation, core.ErrUnsupported)
+		}
 		page, err := box.Query(ctx, core.Query{Parent: parent.ID, Kind: core.Folder, Limit: 1000})
 		if err != nil {
 			return syncError(operation, err)
@@ -87,10 +91,43 @@ func (h *Handler) findFolders(ctx context.Context, op node, session core.Session
 	end := min(start+limit, len(folders))
 	list := make([]node, 0, end-start)
 	for _, folder := range folders[start:end] {
-		list = append(list, shape.apply(h.folder(session.Identity().Scope, folder)))
+		list = append(list, h.shapedFolder(session.Identity().Scope, folder, shape))
 	}
 	root := el(messages, "RootFolder", "", el(types, "Folders", "", list...))
 	root = at(at(at(root, "IndexedPagingOffset", strconv.Itoa(end)), "TotalItemsInView", strconv.Itoa(len(folders))),
 		"IncludesLastItemInRange", strconv.FormatBool(end == len(folders)))
 	return []node{success(operation, root)}
+}
+
+func foldersUnder(tree []core.Object, parent core.ID, deep bool) ([]core.Object, error) {
+	if !deep {
+		var children []core.Object
+		for _, folder := range tree {
+			if folder.Parent == parent {
+				children = append(children, folder)
+			}
+		}
+		return children, nil
+	}
+	children := make(map[core.ID][]core.Object)
+	for _, folder := range tree {
+		children[folder.Parent] = append(children[folder.Parent], folder)
+	}
+	seen := map[core.ID]bool{parent: true}
+	queue := []core.ID{parent}
+	var descendants []core.Object
+	for i := 0; i < len(queue); i++ {
+		for _, folder := range children[queue[i]] {
+			if folder.ID == "" || seen[folder.ID] || folder.Kind != core.Folder {
+				return nil, errors.New("invalid folder tree")
+			}
+			if len(descendants) == 1000 {
+				return nil, core.ErrLimit
+			}
+			seen[folder.ID] = true
+			queue = append(queue, folder.ID)
+			descendants = append(descendants, folder)
+		}
+	}
+	return descendants, nil
 }

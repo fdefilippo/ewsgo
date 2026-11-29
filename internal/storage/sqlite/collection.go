@@ -49,11 +49,11 @@ type CollectionPage struct {
 	More    bool
 }
 
-// Collection reads the folder hierarchy or one message collection. The caller
+// Collection reads the folder hierarchy or one typed item collection. The caller
 // must retain the collection identity with its cursor. Native and core changes
 // to other collections advance the journal without occupying response slots.
 func (s *Store) Collection(ctx context.Context, mailboxID string, kind core.Kind, parent core.ID, after CollectionCursor, limit int) (CollectionPage, error) {
-	if limit < 1 || limit > 512 || kind != core.Folder && kind != core.Message || (kind == core.Message) != (parent != "") {
+	if limit < 1 || limit > 512 || kind < core.Folder || kind > core.AppointmentItem || (kind == core.Folder) != (parent == "") {
 		return CollectionPage{}, core.ErrInvalid
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})

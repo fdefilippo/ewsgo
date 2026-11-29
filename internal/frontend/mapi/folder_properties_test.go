@@ -111,6 +111,20 @@ func TestFolderPropertiesIndependentRowsAndErrors(t *testing.T) {
 	}
 }
 
+func TestFolderRightsReflectVerifiedRights(t *testing.T) {
+	folder := storeFolder{properties: core.Properties{}}
+	if got := projectFolderProperty(folder, folderRightsTag, true, 1252); got.code != PropertyNotFound {
+		t.Fatalf("unknown effective rights were exposed: %+v", got)
+	}
+	folder.properties[core.FolderEffectiveRights] = core.Integer(core.AccessReadItems | core.AccessCreateItems | core.AccessEditAny)
+	for _, tag := range []uint32{folderRightsTag, folderRightsTag & 0xffff0000} {
+		got := projectFolderProperty(folder, tag, true, 1252)
+		if got.code != 0 || got.kind != 3 || !bytes.Equal(got.data, []byte{0x23, 0, 0, 0}) {
+			t.Fatalf("unexpected mapped folder rights: %+v", got)
+		}
+	}
+}
+
 func TestFolderPropertiesBatchFreshReadsAuthorizationAndDiagnostics(t *testing.T) {
 	transport, session, box, cookies := storeFixture(t)
 	identity, _ := transport.namespace.Mailbox(session.Identity())
@@ -136,6 +150,21 @@ func TestFolderPropertiesBatchFreshReadsAuthorizationAndDiagnostics(t *testing.T
 		return storeResponse(t, body).Operations, counts
 	}
 	box.page.Objects[1].Properties[core.DisplayName] = core.Text("Renamed")
+	keys, _ := read(4, 1, 0x0fff0102, 0x0ff90102, 0x0ffa0102)
+	object, code := state.mailbox.lookup(opened.Handles[1], 4)
+	if code != 0 {
+		t.Fatal("missing opened folder")
+	}
+	entry := marshalFolderEntryID(object.binding.mailboxGUID, object.binding.store.replica, fid)
+	wantKeys := append(ropError(7, 1, 0), 0, folderEntryIDBytes, 0)
+	wantKeys = append(wantKeys, entry...)
+	wantKeys = append(wantKeys, folderEntryIDBytes, 0)
+	wantKeys = append(wantKeys, entry...)
+	wantKeys = append(wantKeys, 16, 0)
+	wantKeys = append(wantKeys, object.binding.mailboxGUID[:]...)
+	if !bytes.Equal(keys, wantKeys) {
+		t.Fatal("folder record key or store record key does not match the folder identity")
+	}
 	row, counts := read(4, 1, 0x3001001f, 0x67480014, 0x67490014, 0x0ffe0003, 0x70726976)
 	if counts.properties.Requests != 1 || counts.properties.Requested != 5 || counts.properties.Values != 3 || counts.properties.Errors != 2 || counts.properties.Other != 1 || !counts.properties.Folder || counts.properties.Logon || !slices.Contains(counts.properties.PropertyNames(), "object_type") || !bytes.Contains(row, []byte{'R', 0, 'e', 0, 'n', 0}) {
 		t.Fatal("fresh read or diagnostic counts")

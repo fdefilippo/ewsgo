@@ -16,11 +16,15 @@ import (
 
 var contactFields = map[string]string{
 	"item:Body": "Body", "item:LastModifiedTime": "LastModifiedTime",
-	"contacts:FileAs": "FileAs", "contacts:DisplayName": "DisplayName",
+	"item:ReminderIsSet": "ReminderIsSet", "item:ReminderMinutesBeforeStart": "ReminderMinutesBeforeStart",
+	"item:Sensitivity": "Sensitivity",
+	"contacts:FileAs":  "FileAs", "contacts:DisplayName": "DisplayName",
 	"contacts:GivenName": "GivenName", "contacts:MiddleName": "MiddleName",
 	"contacts:Surname": "Surname", "contacts:Nickname": "Nickname",
 	"contacts:CompanyName": "CompanyName", "contacts:Department": "Department",
 	"contacts:JobTitle": "JobTitle", "contacts:BusinessHomePage": "BusinessHomePage",
+	"contacts:EmailAddresses": "EmailAddresses", "contacts:PhoneNumbers": "PhoneNumbers",
+	"contacts:PhysicalAddresses": "PhysicalAddresses", "contacts:Birthday": "Birthday",
 }
 
 func (s responseShape) contactOnly() bool {
@@ -63,6 +67,11 @@ func (h *Handler) contactFolder(ctx context.Context, s core.Session, ref node) (
 	if _, contacts := box.(core.ContactReader); !ok || !contacts {
 		return core.Object{}, distinguished, core.ErrUnsupported
 	}
+	if _, ok := box.(core.GroupwareSync); ok && !distinguished {
+		folder, err := box.Get(ctx, id)
+		return folder, err == nil && folder.Kind == core.Folder &&
+			folder.Properties[core.GroupwareFolderClass] == core.Text("IPF.Contact"), err
+	}
 	folder, err := folders.SpecialFolder(ctx, core.ContactsFolder)
 	if err != nil || distinguished {
 		return folder, distinguished, err
@@ -75,14 +84,17 @@ func (h *Handler) findItems(ctx context.Context, op node, s core.Session, shape 
 	if op.child(messages, "CalendarView") != nil {
 		return h.findAppointments(ctx, op, s, shape)
 	}
-	if shape.appointmentOnly() {
-		return syncError(operation, core.ErrUnsupported)
-	}
 	parents := op.child(messages, "ParentFolderIds")
 	if parents != nil && len(parents.Children) == 1 {
 		parent := parents.Children[0]
+		if shape.appointmentOnly() || isCalendarFolderReference(parent) {
+			return h.findAppointments(ctx, op, s, shape)
+		}
 		if isContactFolderReference(parent) || op.child(messages, "Restriction") == nil {
 			folder, matched, err := h.contactFolder(ctx, s, parent)
+			if err == nil && folder.Properties[core.GroupwareFolderClass] == core.Text("IPF.Appointment") {
+				return h.findAppointments(ctx, op, s, shape)
+			}
 			if matched {
 				if err != nil {
 					return []node{writeFailure(operation, err, "ErrorFolderNotFound")}
@@ -91,7 +103,7 @@ func (h *Handler) findItems(ctx context.Context, op node, s core.Session, shape 
 			}
 		}
 	}
-	if shape.contactOnly() {
+	if shape.contactOnly() || shape.appointmentOnly() {
 		return syncError(operation, core.ErrUnsupported)
 	}
 	return h.findDraftItems(ctx, op, s, shape)
@@ -99,7 +111,7 @@ func (h *Handler) findItems(ctx context.Context, op node, s core.Session, shape 
 
 func (h *Handler) findContacts(ctx context.Context, op node, s core.Session, shape responseShape, folder core.ID) []node {
 	const operation = "FindItem"
-	if op.attr("Traversal") != "Shallow" || len(shape.extended) != 0 || shape.extra["Body"] {
+	if op.attr("Traversal") != "Shallow" || len(shape.extended) != 0 || shape.extra["Attachments"] || shape.appointmentOnly() {
 		return syncError(operation, core.ErrUnsupported)
 	}
 	offset, limit, descending := 0, 100, false
@@ -113,11 +125,9 @@ func (h *Handler) findContacts(ctx context.Context, op node, s core.Session, sha
 		switch name {
 		case "ItemShape", "ParentFolderIds":
 		case "IndexedPageItemView":
-			var offsetErr, limitErr error
-			offset, offsetErr = strconv.Atoi(part.attr("Offset"))
-			limit, limitErr = strconv.Atoi(part.attr("MaxEntriesReturned"))
-			if offsetErr != nil || limitErr != nil || offset < 0 || limit < 1 || limit > 100 ||
-				part.attr("BasePoint") != "Beginning" || len(part.Children) != 0 {
+			var err error
+			offset, limit, err = groupwarePage(&part)
+			if err != nil {
 				return syncError(operation, core.ErrInvalid)
 			}
 		case "SortOrder":
@@ -158,12 +168,42 @@ func (h *Handler) findContacts(ctx context.Context, op node, s core.Session, sha
 	end := min(start+limit, len(contacts))
 	items := make([]node, 0, end-start)
 	for _, contact := range contacts[start:end] {
-		items = append(items, shape.apply(h.contact(s.Identity().Scope, contact, false)))
+		contact.Notes = findItemBody(contact.Notes)
+		items = append(items, shape.apply(h.contact(s.Identity().Scope, contact, shape.extra["Body"])))
 	}
 	root := el(messages, "RootFolder", "", el(types, "Items", "", items...))
 	root = at(at(at(root, "IndexedPagingOffset", strconv.Itoa(end)), "TotalItemsInView", strconv.Itoa(len(contacts))),
 		"IncludesLastItemInRange", strconv.FormatBool(end == len(contacts)))
 	return []node{success(operation, root)}
+}
+
+func groupwarePage(view *node) (offset int, limit int, err error) {
+	if view == nil {
+		return 0, 100, nil
+	}
+	offset, offsetErr := strconv.Atoi(view.attr("Offset"))
+	limit, limitErr := strconv.Atoi(view.attr("MaxEntriesReturned"))
+	if offsetErr != nil || limitErr != nil || offset < 0 || limit < 1 || limit > 1000 ||
+		view.attr("BasePoint") != "Beginning" || len(view.Children) != 0 {
+		return 0, 0, core.ErrInvalid
+	}
+	return offset, limit, nil
+}
+
+// FindItem bounds streamable text to 255 UTF-16 code units. GetItem returns
+// the complete stored body.
+func findItemBody(body string) string {
+	units := 0
+	for i, char := range body {
+		units++
+		if char > 0xffff {
+			units++
+		}
+		if units > 255 {
+			return body[:i]
+		}
+	}
+	return body
 }
 
 func (h *Handler) getContact(ctx context.Context, s core.Session, ref reference, shape responseShape) node {
@@ -255,6 +295,9 @@ func (h *Handler) contact(scope core.Scope, c core.Contact, includeBody bool) no
 		children = append(children, el(types, "PhoneNumbers", "", phones...))
 	}
 	add("BusinessHomePage", c.WebPage)
+	if c.Birthday != "" {
+		add("Birthday", c.Birthday+"T00:00:00Z")
+	}
 	add("Department", c.Department)
 	add("JobTitle", c.JobTitle)
 	add("Surname", c.Surname)

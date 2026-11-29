@@ -29,13 +29,46 @@ var meetingNamedProperties = []calendarNamedProperty{
 	calendarSearchNamed(serverProcessing, 0x0003),
 }
 
+var meetingMailCorrelationProperties = [...]contentsProperty{
+	calendarSearchNamed(appointmentGlobalID, 0x0102).property,
+	calendarSearchNamed(appointmentCleanID, 0x0102).property,
+}
+
+func meetingMailTableProperty(p contentsProperty) bool {
+	for _, property := range meetingMailCorrelationProperties {
+		if p == property {
+			return true
+		}
+	}
+	for _, field := range meetingNamedProperties {
+		if p == field.property {
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	meetingResponseRequestedTag = 0x0063000b
 	meetingReplyRequestedTag    = 0x0c17000b
+	meetingProcessedTag         = 0x7d01000b
 	messageToMeTag              = 0x0057000b
 	messageCcMeTag              = 0x0058000b
 	messageRecipMeTag           = 0x0059000b
 )
+
+func meetingContentMethod(kind core.MeetingMessageKind) string {
+	switch kind {
+	case core.MeetingRequestMessage:
+		return "REQUEST"
+	case core.MeetingCancellationMessage:
+		return "CANCEL"
+	case core.MeetingAcceptedMessage, core.MeetingTentativeMessage, core.MeetingDeclinedMessage:
+		return "REPLY"
+	default:
+		return ""
+	}
+}
 
 var meetingDeliveryTags = [...]struct{ receivedBy, representing uint32 }{
 	{0x003f0102, 0x00430102}, // EntryId
@@ -45,8 +78,37 @@ var meetingDeliveryTags = [...]struct{ receivedBy, representing uint32 }{
 	{0x00510102, 0x00520102}, // SearchKey
 }
 
+// Identity-only property reads also need room for the projected string or
+// binary values beyond the minimum reserved for per-property errors.
+func meetingIdentityVariableProperty(tag uint32) bool {
+	id, kind := tag>>16, uint16(tag)
+	for _, tags := range [2][4]uint32{senderNameTags, representingNameTags} {
+		for _, candidate := range tags {
+			if id == candidate>>16 {
+				return kind == 0 || kind == 0x001e || kind == 0x001f
+			}
+		}
+	}
+	switch id {
+	case senderEntryTag >> 16, representingEntryTag >> 16, senderSearchKeyTag >> 16, representingSearchKeyTag >> 16:
+		return kind == 0 || kind == 0x0102
+	}
+	for _, pair := range meetingDeliveryTags {
+		if id != pair.receivedBy>>16 && id != pair.representing>>16 {
+			continue
+		}
+		if uint16(pair.receivedBy) == 0x0102 {
+			return kind == 0 || kind == 0x0102
+		}
+		return kind == 0 || kind == 0x001e || kind == 0x001f
+	}
+	return false
+}
+
 var meetingRecipientColumns = [...]uint32{
 	0x0fff0102, // PidTagEntryId.
+	0x0ff90102, // PidTagRecordKey.
+	0x0ffe0003, // PidTagObjectType.
 	0x5ff70102, // PidTagRecipientEntryId.
 	0x39000003, // PidTagDisplayType.
 	0x5ff6001f, // PidTagRecipientDisplayName.
@@ -56,28 +118,85 @@ var meetingRecipientColumns = [...]uint32{
 	0x39fe001f, // PidTagSmtpAddress.
 }
 
+const recipientTransmittableNameTag = 0x3a20001f
+
 func smtpSearchKey(address string) core.Binary {
 	return core.Binary(strings.ToUpper("SMTP:"+address) + "\x00")
 }
 
-func meetingRecipientValues(recipient core.Recipient, organizer bool) [len(meetingRecipientColumns)]core.Value {
-	name := recipient.DisplayName
-	if name == "" {
-		name = recipient.Address
+func meetingRecipientName(recipient core.Recipient) string {
+	if recipient.DisplayName != "" {
+		return recipient.DisplayName
 	}
+	return recipient.Address
+}
+
+func meetingRecipientValues(recipient core.Recipient, organizer bool) [len(meetingRecipientColumns)]core.Value {
+	name := meetingRecipientName(recipient)
 	entry := smtpOneOffEntry(name, recipient.Address)
 	flags := core.Integer(1)
 	if organizer {
 		flags = 3
 	}
 	// MS-OXCICAL defines the entry IDs and flags for iCalendar recipients.
-	return [...]core.Value{entry, entry, core.Integer(0), core.Text(name), flags,
-		core.Bool(true), smtpSearchKey(recipient.Address), core.Text(recipient.Address)}
+	const mailUser = core.Integer(6)
+	return [...]core.Value{entry, entry, mailUser, entry, core.Integer(0),
+		core.Text(name), flags, core.Bool(true), smtpSearchKey(recipient.Address), core.Text(recipient.Address)}
 }
 
 func hasCalendarRecipientRows(row messageRow) bool {
 	flags, _ := row.object.Properties[appointmentStateFlags].(core.Integer)
 	return row.special == core.CalendarFolder && flags&1 != 0 && len(row.object.Recipients) != 0
+}
+
+func meetingMailRecipients(object core.Object) ([]core.Recipient, bool) {
+	organizer, ok := object.Properties[core.MeetingMessageOrganizer].(core.Text)
+	if !ok || nativeMeetingKind(object.Properties) != core.MeetingRequestMessage ||
+		object.Properties[core.IsDraft] == core.Bool(true) || len(object.Recipients) >= core.MaxMailContentMessages {
+		return object.Recipients, false
+	}
+	address, err := mail.ParseAddress(string(organizer))
+	if err != nil || address.Address != string(organizer) || len(organizer) > 320 {
+		return object.Recipients, false
+	}
+	// MS-OXCICAL maps the iCalendar organizer onto its own recipient row.
+	// Only the MAPI view gains this row. MIME and native mail routing keep
+	// the actual email recipients.
+	recipients := make([]core.Recipient, 1, len(object.Recipients)+1)
+	recipients[0] = core.Recipient{Kind: core.RecipientTo, Address: address.Address, DisplayName: address.Address}
+	for _, recipient := range object.Recipients {
+		if !strings.EqualFold(recipient.Address, address.Address) {
+			recipients = append(recipients, recipient)
+		}
+	}
+	return recipients, true
+}
+
+func openedRecipientRows(row messageRow) ([]core.Recipient, bool, bool) {
+	if row.special == 0 && !row.associated {
+		recipients, organizer := meetingMailRecipients(row.object)
+		return recipients, organizer, organizer
+	}
+	return row.object.Recipients, hasCalendarRecipientRows(row), receivedMeetingOrganizer(row)
+}
+
+func projectMeetingRecipientFields(result *projectedMessage, recipients []core.Recipient, organizer bool) {
+	for index, recipient := range recipients {
+		row := result.recipients[index]
+		name := meetingRecipientName(recipient)
+		putContentsValue(row, 0x3001001f, core.Text(name))
+		putContentsValue(row, recipientTransmittableNameTag, core.Text(name))
+		result.bytes += 4 * len(name)
+		for i, value := range meetingRecipientValues(recipient, organizer && index == 0) {
+			putContentsValue(row, meetingRecipientColumns[i], value)
+			switch data := value.(type) {
+			case core.Binary:
+				result.bytes += len(data)
+			case core.Text:
+				result.bytes += 2 * len(data)
+			}
+		}
+	}
 }
 
 func nativeMeetingKind(p core.Properties) core.MeetingMessageKind {
@@ -110,6 +229,12 @@ func projectMeetingProperties(values contentsValues, p core.Properties) {
 	if kind == 0 {
 		return
 	}
+	if p[core.MeetingClientProcessed] == core.Bool(true) {
+		putContentsValue(values, meetingProcessedTag, core.Bool(true))
+	}
+	if ownerID, ok := p[core.OwnerAppointmentID].(core.Integer); ok {
+		putContentsValue(values, ownerAppointmentIDTag, ownerID)
+	}
 	put := func(key core.Key, typ uint16, value core.Value) {
 		if contentsValueType(typ, value) {
 			values[calendarSearchNamed(key, typ).property] = value
@@ -117,8 +242,9 @@ func projectMeetingProperties(values contentsValues, p core.Properties) {
 	}
 	if uid, ok := p[core.MeetingMessageUID].(core.Text); ok {
 		if id := appointmentGlobalIdentity(string(uid)); id != nil {
-			put(appointmentGlobalID, 0x0102, id)
-			put(appointmentCleanID, 0x0102, id)
+			for _, property := range meetingMailCorrelationProperties {
+				values[property] = id
+			}
 		}
 	}
 	put(meetingClass, 0x001f, core.Text("IPM.Appointment"))
@@ -131,6 +257,9 @@ func projectMeetingProperties(values contentsValues, p core.Properties) {
 			}
 			putContentsValue(values, representingEntryTag, smtpOneOffEntry(raw, raw))
 			putContentsValue(values, senderEntryTag, smtpOneOffEntry(raw, raw))
+			key := smtpSearchKey(raw)
+			putContentsValue(values, representingSearchKeyTag, key)
+			putContentsValue(values, senderSearchKeyTag, key)
 		}
 	}
 	if value, ok := p[core.MeetingMessageStart].(core.Timestamp); ok {
@@ -153,6 +282,8 @@ func projectMeetingProperties(values contentsValues, p core.Properties) {
 		put(appointmentStateFlags, 0x0003, core.Integer(3))
 		put(appointmentResponse, 0x0003, core.Integer(5))
 		put(appointmentInvited, 0x000b, core.Bool(true))
+		put(appointmentBusy, 0x0003, p[core.CalendarAvailability])
+		put(appointmentIntended, 0x0003, p[core.CalendarIntendedAvailability])
 		requestType := core.Integer(1)
 		if sequence, ok := p[core.MeetingMessageSequence].(core.Integer); ok && sequence > 0 {
 			requestType = 0x00010000

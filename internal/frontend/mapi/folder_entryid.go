@@ -15,6 +15,8 @@ const folderEntryIDBytes = 46
 const (
 	folderEntryIDTag       = 0x0fff0102
 	parentFolderEntryIDTag = 0x0e090102
+	recordKeyTag           = 0x0ff90102
+	storeRecordKeyTag      = 0x0ffa0102
 )
 
 func marshalFolderEntryID(mailbox, replica [16]byte, fid uint64) []byte {

@@ -570,6 +570,19 @@ func (s *ramStore) commitHierarchy(ctx context.Context, nodes []hierarchyNode, a
 	return result, nil
 }
 
+// hierarchyModified returns the last committed observation for a folder
+// whose current access the caller has already verified.
+func (s *ramStore) hierarchyModified(fid uint64) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key, ok := s.byFID[fid]; ok {
+		if version := s.hierarchy[key]; version.present {
+			return version.observed
+		}
+	}
+	return time.Time{}
+}
+
 func hierarchyXID(replica [16]byte, count uint64) (out [22]byte) {
 	copy(out[:16], replica[:])
 	counter := globalCount(count)

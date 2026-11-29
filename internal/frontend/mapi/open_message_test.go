@@ -231,3 +231,9 @@ func TestOpenSavedAssociatedMessageAndFitRecipients(t *testing.T) {
 		t.Fatal("recipient count lost rows deferred by output budget")
 	}
 }
+
+type existingDraftOnly struct{}
+
+func (existingDraftOnly) CreateMailDraft(context.Context, core.Session, core.ID, string, []byte) (core.Object, error) {
+	return core.Object{}, core.ErrUnsupported
+}

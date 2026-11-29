@@ -268,7 +268,7 @@ func (s *ramStore) updateContactImport(ctx context.Context, box core.Mailbox, fi
 		return 0, err
 	}
 	obj, err := contactMessage(after, d.folder)
-	if err != nil || obj.ID != key.id || obj.Revision < before.Identity.Revision {
+	if err != nil || obj.ID != key.id {
 		return 0, core.ErrOutcomeUnknown
 	}
 	fingerprint, _, err := messageFingerprint(obj)

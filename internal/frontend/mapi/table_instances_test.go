@@ -13,6 +13,17 @@ import (
 	"ewsgo/internal/core"
 )
 
+func TestContentsTableMissingInstanceColumns(t *testing.T) {
+	f, _, _, _ := tableFilterFixture(t, 0x10)
+	columns := []uint32{0x0037001f, 0x30013003, 0x80013040}
+	faiRunOK(t, f, tableColumnsWire(2, columns...))
+	rows := decodeTableRows(t, faiRunOK(t, f, tableQueryWire(2, 1, 1, 10)), columns)
+	if len(rows) != 3 || rows[0][0] != "Zulu" ||
+		rows[0][1] != uint32(PropertyNotFound) || rows[0][2] != uint32(PropertyNotFound) {
+		t.Fatal("missing instance columns changed the flat contents rows")
+	}
+}
+
 func TestContentsTableKeywordInstances(t *testing.T) {
 	f, box, _, _ := categoryFixture(t, 0x10)
 	box.objects[1].Properties[core.MailCategories] = core.Strings{"Bravo", "Alpha", "Alpha"}

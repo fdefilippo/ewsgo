@@ -261,8 +261,10 @@ func (h *Handler) getItems(r *http.Request, op node, s core.Session, shape respo
 func (h *Handler) updateItems(r *http.Request, op node, s core.Session) []node {
 	_, canWriteDrafts := s.Mailbox().(core.MailDraftWriter)
 	_, canWriteMarks := s.Mailbox().(core.MailMarksWriter)
-	if canWriteDrafts || canWriteMarks {
-		return h.updateMailItems(r.Context(), op, s)
+	_, canWriteContacts := s.Mailbox().(core.ContactWriter)
+	_, canWriteAppointments := s.Mailbox().(core.AppointmentWriter)
+	if canWriteDrafts || canWriteMarks || canWriteContacts || canWriteAppointments {
+		return h.updateWritableItems(r.Context(), op, s)
 	}
 	if op.attr("MessageDisposition") != "SaveOnly" {
 		return syncError("UpdateItem", core.ErrUnsupported)

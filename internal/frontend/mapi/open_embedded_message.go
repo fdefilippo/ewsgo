@@ -104,6 +104,9 @@ func openEmbeddedMessage(ctx context.Context, session core.Session, state *conte
 	if attachment.draft != nil && attachment.draft.calendar != nil {
 		return openCalendarException(ctx, session, objects, input, op, handles, cp)
 	}
+	if input.binding.store.isAppointmentMID(attachment.message.mid) {
+		return openNativeCalendarException(ctx, session, objects, input, op, handles, cp)
+	}
 	if request.mode != 0 {
 		return fail(accessDenied)
 	}
